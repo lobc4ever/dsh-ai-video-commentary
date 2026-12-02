@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -133,26 +134,40 @@ def observe(shots, cues, out, use_vision, model, grab_frame, vision_json, progre
         return catalogue
     cache = out / "scene-cache"
     signature = digest(sources(dict.fromkeys(s["path"] for s in shots)))
-    for start in range(0, len(catalogue), 3):
-        batch = catalogue[start:start+3]
-        key = digest(["observe-v1", signature, model, [compact(s) for s in batch]])
+    def observe_batch(batch):
+        key = digest(["observe-v2", signature, model, [[s["id"], s["path"], s["localStart"], s["localEnd"]] for s in batch]])
         cache_file = cache / (key + ".json")
         notes = read(cache_file) or {}
         if not all(isinstance(notes.get(s["id"]), str) and notes[s["id"]].strip() for s in batch):
             prompt = ('按镜头 ID 比较各自的三张连续帧，记录谁、物件、可见动作和前后变化。'
-                      '静态画面也要描述，无法从图中确定的动机不要猜。返回 {"scenes":[{"id":"…","visual":"…"}]}。')
+                      '抄录清晰可读的道具文字、字幕和人物称呼。标明转场、片名或片尾字幕。不要猜身份、关系和动机。返回 {"scenes":[{"id":"…","visual":"…"}]}。')
             parts = [{"type":"text", "text":prompt}]
             for scene in batch:
                 parts.extend(frame_content(scene, cache / key, grab_frame))
-            answer = vision_json(parts, model)
-            notes = {s["id"]: s["visual"] for s in answer.get("scenes", []) if isinstance(s, dict) and s.get("id") and isinstance(s.get("visual"), str)}
-            missing = [s["id"] for s in batch if not isinstance(notes.get(s["id"]), str) or not notes[s["id"]].strip()]
-            if missing:
-                raise ValueError("视觉分析缺少场景：" + ", ".join(missing))
+            for attempt in range(2):
+                try:
+                    answer = vision_json(parts, model)
+                    notes = {s["id"]: s["visual"] for s in answer.get("scenes", []) if isinstance(s, dict) and s.get("id") and isinstance(s.get("visual"), str)}
+                    missing = [s["id"] for s in batch if not isinstance(notes.get(s["id"]), str) or not notes[s["id"]].strip()]
+                    if missing:
+                        raise ValueError("视觉分析缺少场景：" + ", ".join(missing))
+                    break
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                    if attempt:
+                        raise
             save(cache_file, notes)
         for scene in batch:
             scene["picture"] = notes[scene["id"]]
-        progress(100 * min(start+3, len(shots)) / len(shots), f"已分析 {min(start+3,len(shots))}/{len(shots)} 个场景")
+        return len(batch)
+
+    groups = [catalogue[i:i+3] for i in range(0, len(catalogue), 3)]
+    if groups:
+        completed = 0
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+            futures = [pool.submit(observe_batch, group) for group in groups]
+            for future in as_completed(futures):
+                completed += future.result()
+                progress(100 * completed / len(shots), f"已分析 {completed}/{len(shots)} 个场景")
     return catalogue
 
 
@@ -160,18 +175,27 @@ def synopsis(scenes, chat, model):
     records = [compact(s) for s in sorted(scenes, key=lambda s:(s["episode"], s["localStart"]))]
     if not records:
         raise ValueError("没有可分析的场景")
-    prompt = ("阅读以下全部材料，按剧情顺序梳理人物目标、行动、因果、反转和最后揭示的动机。"
-              "引用场景 ID，区分观察到的事实和推测，保留无对白动作。输出不超过 900 字的梗概。")
     while True:
-        summaries = []
-        for group in batches(records, 14000):
+        groups = list(batches(records, 14000))
+        final = len(groups) == 1
+        task = ("综合从第一集到最后一集的全部材料，写可供解说作者使用的完整剧情。"
+                "按顺序写出人物身份和最初诉求、决定改变的原因、行动、揭晓的真实目的、最终选择及有证据的尾声。"
+                if final else "这只是连续的一部分。按发生顺序提取改变主线的事实、决定、物件用途、对白与未解线索。保留本段最后的重要信息，不能把分段边界当作全剧结局。")
+        prompt = (task + "每个事实就近标原始场景 ID。优先保留清晰的画内字幕、信件和黑屏字卡的原意。"
+                  "区分当事人、转述者、回忆、愿望和已发生的事。片名水印不能证明地点或身份。"
+                  "语音识别可能串到相邻镜头，遇到矛盾以可读原片文字和动作交叉核对。最多 900 字。")
+
+        def summarize(group):
             value = chat(prompt + "\n" + json.dumps(group, ensure_ascii=False), model=model, temperature=0.2).strip()
             if not value:
                 raise ValueError("剧情分析返回空内容")
-            summaries.append(value)
-        if len(summaries) == 1:
-            return summaries[0]
-        if len(summaries) >= len(records):
+            return value
+
+        if final:
+            return summarize(groups[0])
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+            summaries = list(pool.map(summarize, groups))
+        if len(summaries) >= len(records) and len(json.dumps(summaries, ensure_ascii=False)) >= len(json.dumps(records, ensure_ascii=False)):
             raise ValueError("剧情摘要超出上下文，无法完整合并")
         records = summaries
 
@@ -179,29 +203,34 @@ def synopsis(scenes, chat, model):
 def sentence_map(lines, story, out, model, ask):
     """Search every scene for each line. A match must quote an actual observation or dialogue."""
     catalogue = [compact(s) for s in story["scenes"]]
-    key = digest(["match-v4", model, story["sources"], story["plot"], catalogue, lines])
-    cache = out / "scene-cache" / (key + ".json")
-    cached = read(cache)
-    if cached is not None:
-        return cached
+    key = digest(["match-v6", model, story["sources"], story["plot"], catalogue])
+    def cache_file(item):
+        return out / "scene-cache" / (digest([key, item]) + ".json")
+    # The preceding sentence can change who a pronoun refers to.
+    requests = [(lines[i - 1] if i else "", line) for i, line in enumerate(lines)]
+    resolved = {item: read(cache_file(item)) for item in dict.fromkeys(requests)}
+    pending = [item for item, row in resolved.items() if row is None]
     by_id = {s["id"]: s for s in story["scenes"]}
-    results = []
-    for offset in range(0, len(lines), 16):
-        subset = lines[offset:offset+16]
+    for offset in range(0, len(pending), 16):
+        subset = pending[offset:offset+16]
         candidates = {i: [] for i in range(1, len(subset)+1)}
-        numbered = dict(enumerate(subset, 1))
-        for group in batches(catalogue, 18000):
+        numbered = {i: item[1] for i, item in enumerate(subset, 1)}
+        context = {i: item[0] for i, item in enumerate(subset, 1)}
+        def search(group):
             prompt = ('按解说句逐句检索源场景。只选确实支持该句核心动作或事实的画面或对白；'
                       '描述物体移动、交换、拿取等动作需要 visual 清楚记录变化。静止的结果或事后承认不能给动作句配画。'
                       '转述说法、解释动机可以用 dialogue。每个事实都须有证据。允许倒叙，缺证据就省略。'
+                      '画内台词或信件可证明说过、写过什么。片名角标、水印不能证明地点和身份。愿望不能证明行动已发生。'
                       '输出 {"matches":[{"line":1,"id":"场景ID","kind":"visual或dialogue",'
                       '"quote":"从所选字段复制一段连续的原文，不改标点，不用省略号"}]}。'
                       '\n全片剧情：' + story["plot"] + '\n解说：' + json.dumps(numbered, ensure_ascii=False)
+                      + '\n各句的前一句（只用于消解指代）：' + json.dumps(context, ensure_ascii=False)
                       + '\n候选场景：' + json.dumps(group, ensure_ascii=False))
             answer = ask(prompt, model=model)
             allowed = {s["id"] for s in group}
             if not isinstance(answer.get("matches"), list):
                 raise ValueError("逐句配画未返回 matches 列表")
+            hits = []
             for hit in answer["matches"]:
                 if not isinstance(hit, dict):
                     continue
@@ -209,36 +238,91 @@ def sentence_map(lines, story, out, model, ask):
                 quote = str(hit.get("quote") or "").strip()
                 if line not in candidates or sid not in allowed or kind not in ("visual", "dialogue") or not quote:
                     continue
-                source = by_id[sid]["picture" if kind == "visual" else "dialogue"]
+                scene = by_id[sid]
+                source = scene["picture" if kind == "visual" else "dialogue"]
                 if quote in source:
-                    candidates[line].append({"id":sid, "kind":kind, "quote":quote, "context":source})
+                    hits.append((line, {"id":sid, "kind":kind, "quote":quote,
+                                        "visual":scene["picture"], "dialogue":scene["dialogue"]}))
+            return hits
+        groups = list(batches(catalogue, 18000))
+        with ThreadPoolExecutor(max_workers=min(3, len(groups)) or 1) as pool:
+            for group_hits in pool.map(search, groups):
+                for number, hit in group_hits:
+                    candidates[number].append(hit)
         # Reject plausible but unsupported interpretations, even when only one scene was proposed.
-        proposed = [{"line": i, "narration": numbered[i], "candidates": hits} for i, hits in candidates.items() if hits]
+        proposed = [{"line": i, "previous": context[i], "narration": numbered[i], "candidates": hits} for i, hits in candidates.items() if hits]
         accepted = {}
         if proposed:
             verdict = ask("核对每句与所引证据。动作句要看得到实际变化，不能用事后对白或静态结果替代。"
                           "解释原因或转述对白可以匹配当时的对白。证据必须支持句子的核心事实，语义相反、"
-                          "含编造细节或仅主题相似就拒绝。只返回通过的句号和最合适的场景 ID。"
-                          '格式 {"accepted":[{"line":1,"id":"场景ID"}]}。\n' + json.dumps(proposed, ensure_ascii=False),
+                          "人名地点仅见于水印、把愿望说成事实、错认说话者、配到不相干的同期画面、"
+                          "含编造细节或仅主题相似就拒绝。一段转写可能跨多个镜头，优先选实际说话人、字卡或道具出现之处。"
+                          '格式 {"accepted":[{"line":1,"id":"最合适的场景ID","kind":"原候选的kind"}]}。\n'
+                          + json.dumps(proposed, ensure_ascii=False),
                           model=model)
             if not isinstance(verdict.get("accepted"), list):
                 raise ValueError("证据核对未返回 accepted 列表")
-            accepted = {item.get("line"): item.get("id") for item in verdict["accepted"] if isinstance(item, dict)}
+            accepted = {item.get("line"): item for item in verdict["accepted"] if isinstance(item, dict)}
         for idx, line in numbered.items():
             options = candidates[idx]
-            chosen = next((h for h in options if h["id"] == accepted.get(idx)), None)
+            choice = accepted.get(idx, {})
+            chosen = next((h for h in options if h["id"] == choice.get("id")
+                           and (not choice.get("kind") or h["kind"] == choice["kind"])), None)
             scene = by_id[chosen["id"]] if chosen else {}
-            results.append({"no":offset+idx, "text":line, "sceneId":scene.get("id", ""),
-                            "path":scene.get("path", ""), "episode":scene.get("episode", 0),
-                            "epName":scene.get("source", ""), "t":scene.get("localStart", 0),
-                            "end":scene.get("localEnd", 0), "frameFrom":chosen["kind"] if chosen else "unmatched",
-                            "cueText":chosen["quote"] if chosen else "", "chars":len(line), "seconds":round(len(line)/4.5, 2)})
-    save(cache, results)
-    return results
+            row = {"text": line, "sceneId": scene.get("id", ""),
+                   "path": scene.get("path", ""), "episode": scene.get("episode", 0),
+                   "epName": scene.get("source", ""), "t": scene.get("localStart", 0),
+                   "end": scene.get("localEnd", 0), "frameFrom": chosen["kind"] if chosen else "unmatched",
+                   "cueText": chosen["quote"] if chosen else "", "chars": len(line), "seconds": round(len(line)/4.5, 2)}
+            item = subset[idx-1]
+            resolved[item] = row
+            save(cache_file(item), row)
+    return [dict(resolved[item], no=index) for index, item in enumerate(requests, 1)]
+
+
+def plot_sources(story):
+    ids = set(re.findall(r"\be\d+s\d+\b", story["plot"], re.IGNORECASE | re.ASCII))
+    return [compact(s) for s in story.get("scenes", []) if s["id"] in ids]
+
+
+def review_story_arc(lines, story, model, ask, target):
+    prompt = ("独立审读整部剧的口播稿。只检查实质性缺失和矛盾：初次观看的人能否明白人物是谁、"
+              "想得到什么、哪个事件改变决定、真正目的、结局的选择与后果。"
+              "原片明确交代的核心动机与结局不能只写半截。不要强加固定套路，支线或非必要的片尾不必补。"
+              "确认人名和说话者；明确区别许愿、报道和已发生的行动。若完整准确，返回空 issues 和原稿；"
+              "否则只纠正有证据的问题，保留好句及其原语言和顺序。让每句话可由一个场景支持，"
+              "同一处对白或屏幕文字表明的决定可以转述。不要输出引用编号，保持自然连贯。"
+              f"目标长度约 {target or sum(map(len, lines))} 字。"
+              '返回 {"issues":["实际缺失或错误"],"lines":["改后的口播句。"]}。'
+              + "\n全剧梗概：" + story["plot"] + "\n梗概引用的原片记录：" + json.dumps(plot_sources(story), ensure_ascii=False)
+              + "\n待审正文：" + json.dumps(lines, ensure_ascii=False))
+    review = ask(prompt, model=model)
+    issues = review.get("issues")
+    if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
+        raise ValueError("全剧文案审读未返回有效问题清单")
+    if not issues:
+        return lines, issues
+    revised = review.get("lines")
+    if not isinstance(revised, list) or not revised or not all(isinstance(v, str) and v.strip() for v in revised):
+        raise ValueError("全剧文案审读未返回有效修订稿")
+    return [v.strip() for v in revised], issues
 
 
 def revise_generated(lines, story, out, model, ask, style="", target=0):
-    """Give an AI draft one evidence-based rewrite. User-edited lines never enter here."""
+    """Audit multi-episode AI narration as a story, then ground its individual lines."""
+    multi = len({s["episode"] for s in story.get("scenes", [])}) > 1
+    if multi:
+        lines, _ = review_story_arc(lines, story, model, ask, target)
+    revised = repair_generated(lines, story, out, model, ask, style, target)
+    if multi and revised != lines:
+        corrected, issues = review_story_arc(revised, story, model, ask, target)
+        if issues:
+            require_matches(sentence_map(corrected, story, out, model, ask))
+            return corrected
+    return revised
+
+
+def repair_generated(lines, story, out, model, ask, style, target):
     total = sum(map(len, lines))
     over_budget = target and total > target * 1.35
     rows = sentence_map(lines, story, out, model, ask)
@@ -254,8 +338,8 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
         prompt = (WRITING_RULE + f" 本段约 {budget} 字，最多 {max(2, round(budget/15))} 句。"
                   "像向朋友讲一个故事，先交代起因，讲清改变局面的行动和后果。"
                   "同一动作的多种画面细节合并成一句。省略片名、字幕位置、镜头解读与无关的逐帧描述。"
-                  "根据梗概校正本段解说稿。保留有据的事件和剧情顺序，"
-                  "删除无依据的推断与重复句。保留可见反转，在结尾说清已揭示的动机。每句一个事实，"
+                  "根据梗概校正本段解说稿。保持原稿语种，保留有据的事件和剧情顺序，"
+                  "删除无依据的推断与重复句。保留本段承担的剧情作用，不要在中间段重复结局。每句一个事实，"
                   "对白转述须写明是谁说的，身份不明可写‘有人说’。"
                   '只输出 {"lines":["一句可配画的完整解说。"]}。'
                   + "\n风格：" + style + "\n全片梗概：" + story["plot"]
@@ -275,10 +359,11 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
     for group in batches([{"line": r["no"], "text": r["text"]} for r in missing], 5000):
         prompt = ("这些自动生成的解说句找不到一个能证明整句的场景。按原句号逐项修正："
                   "如果涉及多个时间或地点，把它拆成最多两句，每句只陈述一个场景中可以直接观察的事。"
-                  "删掉跨场景比较、字幕格式、评价和推测，保留原意。只修这些句子，"
+                  "删掉跨场景比较、字幕格式、评价和推测，保留原意和原稿语种。只修这些句子，"
                   "每项保留至少一个有根据的事实。动作与事后解释分别成句。"
                   '返回 {"repairs":[{"line":1,"sentences":["第一句。","第二句。"]}]}。'
-                  + "\n全片梗概：" + story["plot"] + "\n待修句：" + json.dumps(group, ensure_ascii=False))
+                  + "\n全片梗概：" + story["plot"] + "\n原片记录：" + json.dumps(plot_sources(story), ensure_ascii=False)
+                  + "\n待修句：" + json.dumps(group, ensure_ascii=False))
         edits = ask(prompt, model=model).get("repairs")
         if not isinstance(edits, list):
             raise ValueError("自动稿拆句未返回 repairs 列表")

@@ -32,7 +32,8 @@ if (-not $Python) {
 if (-not $Python) { throw "找不到 Python，请用 -Python 指定" }
 Write-Host "使用 Python: $Python"
 
-& $Python -m pip install --disable-pip-version-check --no-warn-script-location --target $deps --timeout 60 faster-whisper edge-tts
+& $Python -m pip install --disable-pip-version-check --no-warn-script-location --upgrade --target $deps --timeout 60 -r (Join-Path $root "requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "管线依赖安装失败，退出码 $LASTEXITCODE" }
 
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 $env:HF_HUB_DISABLE_SYMLINKS_WARNING = "1"

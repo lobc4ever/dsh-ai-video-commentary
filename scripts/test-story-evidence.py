@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pipeline"))
 import review_flow as review
 import runner
+import script_spec
 import story_evidence as evidence
 import story_graph
 
@@ -36,6 +37,11 @@ class StoryTests(unittest.TestCase):
         cues = [{"start": 20.25, "end": 23.5, "text": "保护证人"}]
         with tempfile.TemporaryDirectory() as tmp:
             result = evidence.observe(scenes, cues, Path(tmp), True, "vision", grab, analyze, Mock())
+            changed = [{"start": 20.25, "end": 23.5, "text": "校正后的对白"}]
+            cached = evidence.observe(scenes, changed, Path(tmp), True, "vision", grab,
+                                      Mock(side_effect=AssertionError("identical frames were sent again")), Mock())
+            self.assertEqual(cached[-1]["dialogue"], "校正后的对白")
+            self.assertEqual(cached[-1]["picture"], result[-1]["picture"])
         self.assertEqual([calls.count(path) for path in paths], [6, 6])
         self.assertEqual([s["dialogue"] for s in result], ["", "", "", "保护证人"])
         chat = Mock(return_value="调包是为了保护证人")
@@ -60,7 +66,42 @@ class StoryTests(unittest.TestCase):
                     patch("script_spec.generate", return_value=generated) as write:
                 review.stage_copy({"video": "fixture"}, out, {"wordCount": 65})
             self.assertIn(story["plot"], write.call_args.kwargs["story_block"])
+            self.assertTrue(write.call_args.kwargs["complete_story"])
         self.assertIn(story["plot"], runner.build_script_prompt({}, 65, "重复台词", plot_text=story["plot"]))
+
+    def test_complete_recaps_can_disclose_a_resolved_ending(self):
+        prompt = script_spec.build_prompt("最后她收到回信。", complete_story=True)
+        self.assertNotIn("不许剧透结局", prompt)
+        self.assertIn("原片有结局就讲完", prompt)
+        result = script_spec.check_script("女孩等到了回信。", complete_story=True)
+        self.assertFalse(any(i["rule"].startswith(("R4 ", "R18 ")) for i in result["issues"]))
+        self.assertIn("不许剧透结局", script_spec.build_prompt("预告"))
+
+    def test_only_final_synthesis_knows_the_whole_story(self):
+        scenes = []
+        for i in range(3):
+            scene = evidence.scene_windows([], 4, f"e{i+1}.mp4", i+1, i*4)[0]
+            scene.update(picture="画" * 7500, dialogue="")
+            scenes.append(scene)
+        def chat(prompt, **kwargs):
+            if "这只是连续的一部分" in prompt:
+                return next(s["id"] for s in scenes if s["id"] in prompt)
+            self.assertTrue(all(s["id"] in prompt for s in scenes))
+            return "完整结局"
+        self.assertEqual(evidence.synopsis(scenes, chat, "model"), "完整结局")
+
+    def test_matching_true_lines_alone_cannot_pass_an_incomplete_recap(self):
+        scenes = []
+        for i in (1, 2):
+            s = evidence.scene_windows([], 4, f"{i}.mp4", i, (i-1)*4)[0]
+            s.update(picture="等待" if i == 1 else "收到回信", dialogue="")
+            scenes.append(s)
+        story = {"scenes": scenes, "plot": "等待 e1s1，收到回信 e2s1。"}
+        corrected = ["她一直在等。", "最后收到了回信。"]
+        ask = Mock(return_value={"issues": ["缺少收信结局"], "lines": corrected})
+        with patch.object(evidence, "sentence_map", return_value=[{"path": "1"}, {"path": "2"}]):
+            self.assertEqual(evidence.revise_generated(corrected[:1], story, None, "model", ask), corrected)
+        self.assertIn("收到回信", ask.call_args.args[0])
 
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
@@ -126,6 +167,7 @@ class StoryTests(unittest.TestCase):
             opposite = evidence.sentence_map(["红信封向左。"], story, out, "model", model)
             self.assertEqual(model.call_count, 3)
             self.assertEqual(positive[0]["episode"], 2)
+            self.assertIn(scene["dialogue"], model.call_args_list[1].args[0])
             self.assertEqual(opposite[0]["frameFrom"], "unmatched")
             with self.assertRaisesRegex(ValueError, "缺少原片证据"):
                 evidence.require_matches(opposite)

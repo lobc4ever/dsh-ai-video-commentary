@@ -812,6 +812,8 @@ def resolve_whisper_model(config: dict) -> tuple[str, str]:
 
 def whisper_model_cached(model_size: str) -> bool:
     """判断某个 faster-whisper 模型是否已完整缓存（优先复用 fetch_model 的离线检查）。"""
+    if (Path(model_size) / "model.bin").is_file():
+        return True
     try:
         from fetch_model import model_cached
 
@@ -2273,6 +2275,8 @@ def asr_stage(project: dict, work: Path, out: Path) -> list[dict]:
     local_hint = "本地已缓存" if whisper_model_cached(model_size) else "首次需下载，约 1.5GB"
     emit(phase="asr", progress=25, message=f"加载语音识别模型 {model_size}（{model_source}，{local_hint}）")
     model = load_whisper_model(model_size)
+    if language and language != "en" and getattr(getattr(model, "model", None), "is_multilingual", True) is False:
+        raise ValueError(f"当前 Whisper 模型只支持英语，无法转写 {language}。请选择多语种模型。")
 
     materials = project.get("materials", [])
     results = []
@@ -2464,7 +2468,9 @@ def build_script_prompt(
         rules.append("合规约束：不得出现血腥、色情、暴恐、违法犯罪细节等违规描写，不得出现真实人名与品牌，用词克制。")
 
     if part_total == 1:
-        if is_last:
+        if plot_text:
+            rules.append("完整讲出原片已经揭晓的因果、最后的选择及结果。若结尾说的是愿望或新闻，明确归因。")
+        else:
             rules.append("结尾要有反转或悬念收束，不要平淡收场。")
     else:
         rules.append(f"这是全文的第 {part_index}/{part_total} 部分，只写本部分的剧情，不要写总结。")
@@ -8827,7 +8833,7 @@ def prepare_project_story(project, transcript, out, *, resume=False):
              "vlm": project["config"].get("vlm", True), "visionModel": project["config"].get("visionModel")}
     cache = out / "story_context.json"
     story = evidence.read(cache)
-    source_key = evidence.digest([transcript, state, review.vision_model(state)])
+    source_key = evidence.digest(["story-v2", transcript, state, review.vision_model(state)])
     if story and story.get("sources") == signature and (story.get("inputKey") == source_key or (resume and not story.get("inputKey"))):
         return story
     directory = out / "story-analysis"

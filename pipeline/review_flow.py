@@ -150,7 +150,10 @@ def review_root(create: bool = True) -> Path:
             cached = marker.read_text(encoding="utf-8").strip()
         except Exception:  # noqa: BLE001
             cached = ""
-        if cached and Path(cached).is_dir() and _ffmpeg_can_write(Path(cached)):
+        explicit = os.environ.get("DSH_AI_VIDEO_REVIEW_ROOT")
+        if explicit and _ffmpeg_can_write(Path(explicit)):
+            _ROOT_CACHE = Path(explicit)
+        elif cached and Path(cached).is_dir() and _ffmpeg_can_write(Path(cached)):
             _ROOT_CACHE = Path(cached)
         else:
             _ROOT_CACHE = _choose_root()
@@ -166,13 +169,14 @@ def review_root(create: bool = True) -> Path:
 
 def run_dir(run_id: str, create: bool = True) -> Path:
     safe = re.sub(r"[^0-9A-Za-z_.-]", "_", run_id or "") or f"r{int(time.time())}"
+    roots = _all_roots()
+    # Updates must go beside the state that was loaded, even after the root changes.
+    for root in roots:
+        candidate = root / safe
+        if (candidate / "state.json").is_file():
+            return candidate
     if not create:
-        # 读：任一候选根里有就直接用（根漂移后老 run 仍能打开）
-        for root in _all_roots():
-            candidate = root / safe
-            if (candidate / "state.json").is_file():
-                return candidate
-        for root in _all_roots():
+        for root in roots:
             candidate = root / safe
             if candidate.is_dir():
                 return candidate
@@ -1149,6 +1153,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
                     prompt_text, system=system, temperature=temperature, model=copy_model, timeout=300
                 ),
                 story_block=story_block + (f"\n\n口吻要求：{label}" if label else ""),
+                complete_story=True,
                 extra=skill_block,          # skill 硬规则放在剧情积木之前，权重更高
                 background_block=background_block,
                 subtitles=subtitles,
@@ -1180,6 +1185,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
                             prompt_text, system=system, temperature=temperature, model=copy_model, timeout=300
                         ),
                         story_block=story_block + (f"\n\n口吻要求：{label}" if label else ""),
+                        complete_story=True,
                         extra=(skill_block or "") + retry_block,
                         background_block=background_block,
                         subtitles=subtitles,
@@ -1210,7 +1216,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
         if original != revised:
             body = "\n".join(revised)
             import script_spec
-            check = script_spec.check_script(body, target_chars=word_count, subtitles=subtitles, style=label)
+            check = script_spec.check_script(body, target_chars=word_count, subtitles=subtitles, style=label, complete_story=True)
             log.append("已按原片证据修订生成稿")
         # 可见文案清掉 @bXX；「每句挂哪一拍」单独存进 JSON 的 beatSeq
         beat_seq = re.findall(r"@(b\d+)", body)

@@ -79,7 +79,7 @@ JUDGE_WORDS = (
 NARRATIVE_STYLES = {"第三人称剧情", "简洁直接", "故事化叙述", "富有画面感", "感性抒情"}
 
 
-def check_recap_quality(body: str, style: str = "") -> list[tuple[str, str]]:
+def check_recap_quality(body: str, style: str = "", complete_story: bool = False) -> list[tuple[str, str]]:
     """R14 反流水账 / R15 判断句密度 / R16 钩子合规。返回问题列表。"""
     issues: list[tuple[str, str]] = []
     clean = re.sub(r"\s+", "", body)
@@ -126,7 +126,7 @@ def check_recap_quality(body: str, style: str = "") -> list[tuple[str, str]]:
         issues.append(("R16 开头钩子", "开头是引号台词，不是钩子"))
 
     # R18：结尾必须留悬念/提问（提升互动）
-    if sentences:
+    if sentences and not complete_story:
         last = sentences[-1]
         if not (("？" in body[-40:]) or any(word in last for word in
                 ("吗", "呢", "吧", "你觉得", "换成你", "你猜", "下一集", "后面", "能不能"))):
@@ -157,13 +157,13 @@ def check_recap_quality(body: str, style: str = "") -> list[tuple[str, str]]:
 
 def check_script(text: str, target_chars: int = 0, seconds: float = 0.0,
                  rate: float = 4.5, subtitles: str = "", characters: list[str] | None = None,
-                 style: str = "") -> dict:
+                 style: str = "", complete_story: bool = False) -> dict:
     """返回 {ok, issues:[{rule,detail}], stats:{...}}。rate=语速，按 skill v3 取 4.5 字/秒。"""
     text = (text or "").strip()
     sentences = split_sentences(text)
     paragraphs = split_paragraphs(text)
     issues: list[dict] = []
-    for code, detail in check_recap_quality(text, style=style):
+    for code, detail in check_recap_quality(text, style=style, complete_story=complete_story):
         issues.append({"rule": code, "detail": detail})
 
     first = sentences[0] if sentences else ""
@@ -188,7 +188,7 @@ def check_script(text: str, target_chars: int = 0, seconds: float = 0.0,
             warnings.append({"rule": "R3 排版建议每 3 句换行", "detail": f"{len(loose)} 段偏长"})
 
     tail = "".join(sentences[-2:]) if sentences else ""
-    for word in BANNED_ENDING:
+    for word in (() if complete_story else BANNED_ENDING):
         if word in tail:
             issues.append({"rule": "R4 结尾必须留扣", "detail": f"结尾出现「{word}」"})
             break
@@ -429,7 +429,7 @@ def style_spec(name: str) -> dict[str, str]:
 
 def build_prompt(story_block: str, style: str = "", technique: str = "", word_count: int = 500,
                  platform: str = "", hook: str = "", extra: str = "",
-                 background_block: str = "") -> str:
+                 background_block: str = "", complete_story: bool = False) -> str:
     """解说稿三段式 prompt：钩子 → 背景速览 → 顺片推进（禁止复述台词）。"""
     structure = STRUCTURES.get(technique) or technique or STRUCTURES["钩子-反转-留扣"]
     hook_line = hook or (HOOKS[0] if HOOKS else "")
@@ -447,6 +447,16 @@ def build_prompt(story_block: str, style: str = "", technique: str = "", word_co
         for rule in spec.get("rules") or []:
             style_block.append(f"- {rule}")
         style_block.append("")
+    if complete_story:
+        return "\n".join(style_block + [
+            f"把整部作品讲给第一次看的观众。目标 {word_count} 字，适合配音。口吻：{style or '自然叙事'}。",
+            "第一行用【题材】概括主线，空一行写正文，每段三四句，不输出镜头编号。",
+            "交代主角身份和最初所求，具体说明谁因什么改变了决定，真相如何揭晓，最后做了什么选择。",
+            "原片有结局就讲完；结尾如果只表达愿望，准确转述愿望。新闻、回忆和现实要讲清时间与归属。",
+            "每句只讲一个能在同一处原片找到的事实；字幕或信件说明的原因可以转述。角色与说话者拿不准就用稳妥称呼。",
+            "从全片梗概选主线，再使用积木核实细节。不要把片名水印当地点，不要逐镜头罗列动作。",
+            technique, extra, background_block, story_block,
+        ])
     lines = style_block + [
         "你在给**竖屏短剧混剪**写口播解说稿（会被 TTS 念出来，配原片画面）。",
         f"目标字数：{word_count} 字（配音语速 4.5 字/秒，约 {word_count / 4.5:.0f} 秒；"
@@ -537,13 +547,13 @@ def ensure_paragraphs(body: str, per_paragraph: int = 4) -> str:
 def generate(llm_chat, *, story_block: str, style: str = "", technique: str = "", word_count: int = 500,
              platform: str = "", hook: str = "", target_chars: int = 0, attempts: int = 2,
              subtitles: str = "", characters: list[str] | None = None,
-             background_block: str = "", extra: str = "") -> dict:
+             background_block: str = "", extra: str = "", complete_story: bool = False) -> dict:
     """生成 → 自检 → 带着问题重写（最多 attempts 轮），返回最好的一版。
 
     `extra` 用来塞 skill 硬规则块（放在剧情积木之前，权重比 append 到末尾高）。
     """
     prompt = build_prompt(story_block, style, technique, word_count, platform, hook,
-                          extra=extra, background_block=background_block)
+                          extra=extra, background_block=background_block, complete_story=complete_story)
     best = {"text": "", "summary": "", "check": None, "tries": 0}
     feedback = ""
     for index in range(max(1, attempts)):
@@ -559,7 +569,7 @@ def generate(llm_chat, *, story_block: str, style: str = "", technique: str = ""
             # 分段必须在 backfill 之后：backfill 会按行重组，把空行吃掉
             body = ensure_paragraphs(body)
         result = check_script(body, target_chars or word_count, rate=4.5,
-                              subtitles=subtitles, characters=characters, style=style)
+                              subtitles=subtitles, characters=characters, style=style, complete_story=complete_story)
         record = {"text": body, "summary": summary, "check": result, "tries": index + 1}
         if best["check"] is None or len(result["issues"]) < len(best["check"]["issues"]):
             best = record
