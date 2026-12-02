@@ -18,6 +18,11 @@ import voice_clone
 
 
 class ReviewPipelineTests(unittest.TestCase):
+    def test_malformed_model_json_is_requested_again_without_changing_evidence_quotes(self):
+        with patch.object(review_flow, "llm_chat", side_effect=['{"line": “坏”}', '{"line":"她说“好”"}']) as chat:
+            self.assertEqual(review_flow.llm_json("提取原文"), {"line": "她说“好”"})
+        self.assertEqual(chat.call_count, 2)
+
     def test_burned_title_uses_project_metadata_before_the_folder_name(self):
         self.assertEqual(runner.resolve_drama_title({}, self.out, project_name="海岛来信"), "《海岛来信》")
         self.assertEqual(runner.resolve_drama_title({"dramaTitle": "手设片名"}, self.out, project_name="海岛来信"),

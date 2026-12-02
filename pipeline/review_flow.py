@@ -284,20 +284,20 @@ def llm_chat(prompt: str, *, system: str = "", json_mode: bool = False,
 
 def llm_json(prompt: str, *, system: str = "", temperature: float = 0.2, model: str = "",
              timeout: int = 240, max_tokens: int | None = None) -> dict:
-    raw = llm_chat(prompt, system=system, json_mode=True, temperature=temperature,
-                   model=model, timeout=timeout, max_tokens=max_tokens).strip()
-    raw = re.sub(r"^```(?:json)?\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw).strip()
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        start, end = raw.find("{"), raw.rfind("}")
-        if start != -1 and end > start:
+    for attempt in range(2):
+        raw = llm_chat(prompt, system=system, json_mode=True, temperature=temperature,
+                       model=model, timeout=timeout, max_tokens=max_tokens).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
+        for candidate in (raw, raw[raw.find("{"):raw.rfind("}")+1]):
             try:
-                return json.loads(raw[start:end + 1])
+                result = json.loads(candidate)
+                if isinstance(result, dict):
+                    return result
             except json.JSONDecodeError:
                 pass
-        raise RuntimeError(f"模型输出不是合法 JSON（长度 {len(raw)}，尾部：…{raw[-200:]}）")
+        if not attempt:
+            prompt += "\n上一份响应不是合法 JSON。重新作答，只输出一个 JSON 对象，键和值用英文双引号界定，准确转义字符串。"
+    raise RuntimeError(f"模型输出不是合法 JSON（长度 {len(raw)}，尾部：…{raw[-200:]}）")
 
 
 # ── ffmpeg / ffprobe ────────────────────────────────────────────────────────

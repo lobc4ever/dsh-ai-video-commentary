@@ -120,11 +120,11 @@ class StoryTests(unittest.TestCase):
             scenes.append(s)
         story = {"scenes": scenes, "plot": "等待 e1s1，收到回信 e2s1。"}
         corrected = ["她一直在等。", "最后收到了回信。"]
-        ask = Mock(side_effect=[{"issues": ["缺少收信结局"]}, {"lines": ["她一直在等。最后收到了回信。"]}])
+        ask = Mock(side_effect=[{"issues": ["缺少收信结局"]}, {"lines": ["她一直在等。最后收到了回信。"]}, {"issues": []}])
         with patch.object(evidence, "sentence_map", return_value=[{"path": "1"}, {"path": "2"}]):
             self.assertEqual(evidence.revise_generated(corrected[:1], story, None, "model", ask), corrected)
         self.assertIn("收到回信", ask.call_args.args[0])
-        self.assertIn("缺少收信结局", ask.call_args.args[0])
+        self.assertIn("缺少收信结局", ask.call_args_list[1].args[0])
 
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
@@ -136,7 +136,7 @@ class StoryTests(unittest.TestCase):
             story_graph.extract(body, llm=analyze)
 
     def test_unsupported_detail_can_be_dropped_only_with_complete_remaining_arc(self):
-        story = {"scenes": [{"episode": 1}, {"episode": 2}]}
+        story = {"scenes": [{"episode": 1}, {"episode": 2}], "plot": "收信，回家"}
         lines = ["她拿到信。", "信封是蓝色。", "她决定回去。"]
         good = [{"no": 1, "path": "a"}, {"no": 3, "path": "b"}]
         all_rows = [good[0], {"no": 2, "path": ""}, good[1]]
@@ -146,10 +146,51 @@ class StoryTests(unittest.TestCase):
                     patch.object(evidence, "story_arc_issues", return_value=gaps), \
                     patch.object(evidence, "sentence_map", side_effect=[all_rows, good]):
                 if gaps:
-                    with self.assertRaisesRegex(ValueError, "缺少原片证据"):
-                        evidence.revise_generated(lines, story, None, "", None)
+                    with self.assertRaisesRegex(ValueError, "没有修正"):
+                        evidence.revise_generated(lines, story, None, "", Mock(return_value={"edits": []}))
                 else:
                     self.assertEqual(evidence.revise_generated(lines, story, None, "", None), [lines[0], lines[2]])
+
+    def test_final_audit_restores_a_direction_lost_during_evidence_repairs(self):
+        lines = ["船送到了信。", "她说要回去。"]
+        ask = Mock(return_value={"edits": [{"line": 2, "sentences": ["她决定返回海岛。"]}]})
+        check = Mock(return_value=[{"path": "source"}, {"path": "source"}])
+        with patch.object(evidence, "sentence_map", check), \
+                patch.object(evidence, "story_arc_issues", side_effect=[["回去的目的地没有交代"], []]):
+            final = evidence.finalize_story(lines, {"plot": "她从岛上来，决定返回海岛。"}, None, "", ask)
+        self.assertEqual(final, [lines[0], "她决定返回海岛。"])
+        self.assertEqual(check.call_args.args[0], final)
+
+    def test_cross_episode_reference_preserves_the_primary_decision_shot(self):
+        scenes = [evidence.scene_windows([], 4, f"{i}.mp4", i, 4*(i-1))[0] for i in (1, 2)]
+        scenes[0].update(picture="乘客说自己从海岛来", dialogue="")
+        scenes[1].update(picture="字卡：我决定回去", dialogue="")
+        story = {"plot": "e1s1 说明来处，e2s1 作出返回决定。", "scenes": scenes}
+        link = {"line": 1, "primary": {"id": "e2s1", "kind": "visual", "quote": "我决定回去"},
+                "reference": {"id": "e1s1", "kind": "visual", "quote": "从海岛来"}}
+        matches = evidence.resolve_references([("", "她决定返回海岛。")], story, "",
+                                              Mock(side_effect=[{"links": [link]}, {"accepted": [1]}]))
+        self.assertEqual((matches[1]["sceneId"], matches[1]["referenceSceneId"]), ("e2s1", "e1s1"))
+        link["reference"]["quote"] = "从码头来"
+        self.assertEqual(evidence.resolve_references([("", "她决定返回码头。")], story, "",
+                                                     Mock(return_value={"links": [link]})), {})
+
+    def test_ranked_candidates_fall_back_to_the_full_catalogue(self):
+        scenes = evidence.scene_windows([], 510, "1.mp4", 1, 0)
+        for scene in scenes:
+            scene.update(picture="静止", dialogue="")
+        last = scenes[-1]
+        last["picture"] = "藏着的纸露出"
+        story = {"plot": "e1s1 开头", "sources": [], "scenes": scenes}
+        def ask(prompt, **kwargs):
+            if "核对每句与所引证据" in prompt:
+                return {"accepted": [{"line": 1, "id": last["id"]}]}
+            if last["id"] in prompt:
+                return {"matches": [{"line": 1, "id": last["id"], "kind": "visual", "quote": last["picture"]}]}
+            return {"matches": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            row, = evidence.sentence_map(["秘密浮现了。"], story, Path(tmp), "model", ask)
+        self.assertEqual(row["sceneId"], last["id"])
 
     def test_whole_seconds_and_episode_filenames(self):
         for stamp, expected in [("00:06:34", 394), ("00:06:34.5", 394.5),
