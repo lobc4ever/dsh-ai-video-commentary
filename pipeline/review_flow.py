@@ -977,8 +977,17 @@ def vision_json(content, model):
     payload = {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0.1}
     request = urllib.request.Request(f"{GATEWAY}/chat/completions", data=json.dumps(payload).encode(),
                                      headers={"content-type": "application/json", "authorization": f"Bearer {GATEWAY_KEY}"})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        raw = json.load(response)["choices"][0]["message"]["content"].strip()
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            raw = json.load(response)["choices"][0]["message"]["content"].strip()
+    except urllib.error.HTTPError as error:
+        try:
+            code = (json.loads(error.read()) or {}).get("error", {}).get("code")
+        except (ValueError, AttributeError):
+            code = None
+        if code == "CONTENT_REFUSED":
+            raise evidence.VisionRefused("视觉服务拒绝处理该批镜头") from error
+        raise
     return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw))
 
 
@@ -1001,7 +1010,9 @@ def stage_timeline(state: dict, out: Path, params: dict):
     target = out / "04-timeline.json"
     paths = state.get("materials") or [state["video"]]
     evidence.save(target, {"shots": scenes, "sources": evidence.sources(paths), "vlm": use_vision})
-    return {"覆盖镜头": len(scenes), "画面描述": sum(bool(s["picture"]) for s in scenes)}, [str(target)], []
+    ocr_only = sum(s.get("observationMode") == "ocr" for s in scenes)
+    return {"覆盖镜头": len(scenes), "画面描述": sum(bool(s["picture"]) and s.get("observationMode") != "ocr" for s in scenes),
+            "仅本地文字识别": ocr_only}, [str(target)], ([f"{ocr_only} 个镜头被视觉服务拒绝，仅使用本地 OCR 和同期对白"] if ocr_only else [])
 
 
 def stage_plot(state: dict, out: Path, params: dict):

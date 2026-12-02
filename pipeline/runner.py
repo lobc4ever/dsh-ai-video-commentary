@@ -8833,7 +8833,7 @@ def prepare_project_story(project, transcript, out, *, resume=False):
              "vlm": project["config"].get("vlm", True), "visionModel": project["config"].get("visionModel")}
     cache = out / "story_context.json"
     story = evidence.read(cache)
-    source_key = evidence.digest(["story-v2", transcript, state, review.vision_model(state)])
+    source_key = evidence.digest(["story-v3", transcript, state, review.vision_model(state)])
     if story and story.get("sources") == signature and (story.get("inputKey") == source_key or (resume and not story.get("inputKey"))):
         return story
     directory = out / "story-analysis"
@@ -8848,7 +8848,9 @@ def prepare_project_story(project, transcript, out, *, resume=False):
     (directory / "01-transcript.srt").write_text(review.srt_from_segments(cues), encoding="utf-8")
     emit(phase="script", progress=41, message="分析全片场景、对白和结尾")
     review.stage_shots(state, directory, {})
-    review.stage_timeline(state, directory, {})
+    _, _, notices = review.stage_timeline(state, directory, {})
+    for notice in notices:
+        emit(phase="script", progress=42, message=notice)
     review.stage_plot(state, directory, {})
     story = evidence.read(directory / "story_context.json")
     story["inputKey"] = source_key

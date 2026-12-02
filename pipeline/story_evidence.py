@@ -15,6 +15,25 @@ WRITING_RULE = ("先根据全片梗概构思完整的解说，再写可直接朗
                 "事实有限时可以缩短，禁止为凑字数编造情节、泛泛设问或添加互动口号。")
 
 
+class VisionRefused(RuntimeError):
+    """Provider explicitly declined these frames. Network errors use the normal retry path."""
+
+
+def read_frame_text(batch, directory):
+    from rapidocr_onnxruntime import RapidOCR
+    engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+    notes = {"ocrOnly": [scene["id"] for scene in batch]}
+    for scene in batch:
+        unique = []
+        for i in range(3):
+            rows, _ = engine(str(directory / f"{scene['id']}-{i}.jpg"))
+            for _, text, confidence in rows or []:
+                if confidence >= 0.8 and text.strip() and text not in unique:
+                    unique.append(text)
+        notes[scene["id"]] = "、".join(unique)
+    return notes
+
+
 def digest(value):
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -124,10 +143,17 @@ def batches(items, budget):
 
 def observe(shots, cues, out, use_vision, model, grab_frame, vision_json, progress):
     catalogue = []
+    timed, loose = [], []
+    for cue in cues:
+        # Sparse ASR sometimes assigns a few words to minutes of silence. Keep the
+        # words for story context, but don't present them as proof for each shot.
+        units = len(re.findall(r"[A-Za-z0-9]+|[^\W_]", cue["text"]))
+        (loose if cue["end"] - cue["start"] > max(12, 4 + units) else timed).append(cue)
     for shot in shots:
         row = dict(shot)
-        row["dialogue"] = " ".join(c["text"] for c in cues
+        row["dialogue"] = " ".join(c["text"] for c in timed
                                    if c["start"] < row["end"] and c["end"] > row["start"])
+        row["looseDialogue"] = " ".join(c["text"] for c in loose if row["start"] <= c["start"] < row["end"])
         row["picture"] = ""
         catalogue.append(row)
     if not use_vision:
@@ -138,7 +164,7 @@ def observe(shots, cues, out, use_vision, model, grab_frame, vision_json, progre
         key = digest(["observe-v2", signature, model, [[s["id"], s["path"], s["localStart"], s["localEnd"]] for s in batch]])
         cache_file = cache / (key + ".json")
         notes = read(cache_file) or {}
-        if not all(isinstance(notes.get(s["id"]), str) and notes[s["id"]].strip() for s in batch):
+        if not all(isinstance(notes.get(s["id"]), str) and (notes[s["id"]].strip() or s["id"] in notes.get("ocrOnly", [])) for s in batch):
             prompt = ('按镜头 ID 比较各自的三张连续帧，记录谁、物件、可见动作和前后变化。'
                       '抄录清晰可读的道具文字、字幕和人物称呼。标明转场、片名或片尾字幕。不要猜身份、关系和动机。返回 {"scenes":[{"id":"…","visual":"…"}]}。')
             parts = [{"type":"text", "text":prompt}]
@@ -152,12 +178,19 @@ def observe(shots, cues, out, use_vision, model, grab_frame, vision_json, progre
                     if missing:
                         raise ValueError("视觉分析缺少场景：" + ", ".join(missing))
                     break
+                except VisionRefused:
+                    notes = read_frame_text(batch, cache / key)
+                    break
                 except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                     if attempt:
                         raise
             save(cache_file, notes)
         for scene in batch:
             scene["picture"] = notes[scene["id"]]
+            if scene["id"] in notes.get("ocrOnly", []):
+                scene["observationMode"] = "ocr"
+                if scene["picture"]:
+                    scene["picture"] = "仅有画内文字（本地OCR，不能证明动作或地点）：" + scene["picture"]
         return len(batch)
 
     groups = [catalogue[i:i+3] for i in range(0, len(catalogue), 3)]
@@ -172,7 +205,12 @@ def observe(shots, cues, out, use_vision, model, grab_frame, vision_json, progre
 
 
 def synopsis(scenes, chat, model):
-    records = [compact(s) for s in sorted(scenes, key=lambda s:(s["episode"], s["localStart"]))]
+    records = []
+    for scene in sorted(scenes, key=lambda s:(s["episode"], s["localStart"])):
+        row = compact(scene)
+        if scene.get("looseDialogue"):
+            row["时间不精确的长段转写，仅供背景"] = scene["looseDialogue"]
+        records.append(row)
     if not records:
         raise ValueError("没有可分析的场景")
     while True:
@@ -180,6 +218,9 @@ def synopsis(scenes, chat, model):
         final = len(groups) == 1
         task = ("综合从第一集到最后一集的全部材料，写可供解说作者使用的完整剧情。"
                 "按顺序写出人物身份和最初诉求、决定改变的原因、行动、揭晓的真实目的、最终选择及有证据的尾声。"
+                "将线索连起来：对‘回来、回去、带给他们’等省略说法，追溯是谁从哪里出发、目前在哪里、东西从谁交给谁。"
+                "若全剧情境唯一指向某处或某人，就写明并分别引用建立指代和作出决定的场景；仍有多种解释才标未明。"
+                "角色说自己准备去哪与画面已经抵达是两种事实。用连贯的剧情梳理代替逐镜头列举。"
                 if final else "这只是连续的一部分。按发生顺序提取改变主线的事实、决定、物件用途、对白与未解线索。保留本段最后的重要信息，不能把分段边界当作全剧结局。")
         prompt = (task + "每个事实就近标原始场景 ID。优先保留清晰的画内字幕、信件和黑屏字卡的原意。"
                   "区分当事人、转述者、回忆、愿望和已发生的事。片名水印不能证明地点或身份。"
@@ -203,7 +244,7 @@ def synopsis(scenes, chat, model):
 def sentence_map(lines, story, out, model, ask):
     """Search every scene for each line. A match must quote an actual observation or dialogue."""
     catalogue = [compact(s) for s in story["scenes"]]
-    key = digest(["match-v6", model, story["sources"], story["plot"], catalogue])
+    key = digest(["match-v7", model, story["sources"], story["plot"], catalogue])
     def cache_file(item):
         return out / "scene-cache" / (digest([key, item]) + ".json")
     # The preceding sentence can change who a pronoun refers to.
@@ -221,6 +262,7 @@ def sentence_map(lines, story, out, model, ask):
                       '描述物体移动、交换、拿取等动作需要 visual 清楚记录变化。静止的结果或事后承认不能给动作句配画。'
                       '转述说法、解释动机可以用 dialogue。每个事实都须有证据。允许倒叙，缺证据就省略。'
                       '画内台词或信件可证明说过、写过什么。片名角标、水印不能证明地点和身份。愿望不能证明行动已发生。'
+                      '人物姓名、物件和“回去”的指代可由全剧已建立的事实确定；所选镜头必须呈现此句本身的决定、动作或原话。'
                       '输出 {"matches":[{"line":1,"id":"场景ID","kind":"visual或dialogue",'
                       '"quote":"从所选字段复制一段连续的原文，不改标点，不用省略号"}]}。'
                       '\n全片剧情：' + story["plot"] + '\n解说：' + json.dumps(numbered, ensure_ascii=False)
@@ -258,7 +300,8 @@ def sentence_map(lines, story, out, model, ask):
                           "人名地点仅见于水印、把愿望说成事实、错认说话者、配到不相干的同期画面、"
                           "含编造细节或仅主题相似就拒绝。一段转写可能跨多个镜头，优先选实际说话人、字卡或道具出现之处。"
                           '格式 {"accepted":[{"line":1,"id":"最合适的场景ID","kind":"原候选的kind"}]}。\n'
-                          + json.dumps(proposed, ensure_ascii=False),
+                          + "全剧仅用于核对称呼与方向，不能替代所选镜头的动作证据："
+                          + story["plot"] + "\n" + json.dumps(proposed, ensure_ascii=False),
                           model=model)
             if not isinstance(verdict.get("accepted"), list):
                 raise ValueError("证据核对未返回 accepted 列表")
@@ -289,6 +332,7 @@ def review_story_arc(lines, story, model, ask, target):
     prompt = ("独立审读整部剧的口播稿。只检查实质性缺失和矛盾：初次观看的人能否明白人物是谁、"
               "想得到什么、哪个事件改变决定、真正目的、结局的选择与后果。"
               "原片明确交代的核心动机与结局不能只写半截。不要强加固定套路，支线或非必要的片尾不必补。"
+              "让第一次听的人听懂方向：‘回去’是回哪，‘送信’是谁托谁送给谁。用前文已建立的关系解析省略的对象，仍无法唯一确定的不要猜。"
               "确认人名和说话者；明确区别许愿、报道和已发生的行动。若完整准确，返回空 issues 和原稿；"
               "否则只纠正有证据的问题，保留好句及其原语言和顺序。让每句话可由一个场景支持，"
               "同一处对白或屏幕文字表明的决定可以转述。不要输出引用编号，保持自然连贯。"

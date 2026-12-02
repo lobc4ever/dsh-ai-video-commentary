@@ -11,3 +11,4 @@ numpy>=1.24
 av>=12,<19              # faster-whisper 1.x uses av.open(metadata_errors=...), removed in PyAV 19
 faster-whisper>=1.0     # 本地 ASR，CPU int8；六步流水线第 1 步
 edge-tts>=7.0           # 配音，12 音色；一键成片的 tts 阶段
+rapidocr-onnxruntime>=1.4,<2  # 本地识别视觉服务明确拒绝处理的画内文字

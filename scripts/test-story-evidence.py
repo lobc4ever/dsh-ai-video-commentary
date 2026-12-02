@@ -69,6 +69,28 @@ class StoryTests(unittest.TestCase):
             self.assertTrue(write.call_args.kwargs["complete_story"])
         self.assertIn(story["plot"], runner.build_script_prompt({}, 65, "重复台词", plot_text=story["plot"]))
 
+    def test_sparse_long_transcript_is_context_not_a_shot_quote(self):
+        windows = evidence.scene_windows([], 30, "1.mp4", 1, 0)
+        cue = {"start": 1, "end": 29, "text": "回头见"}
+        rows = evidence.observe(windows, [cue], None, False, "", None, None, None)
+        self.assertTrue(all(not r["dialogue"] for r in rows))
+        self.assertEqual([r["looseDialogue"] for r in rows if r["looseDialogue"]], ["回头见"])
+        chat = Mock(return_value="梗概")
+        evidence.synopsis(rows, chat, "")
+        self.assertIn("回头见", chat.call_args.args[0])
+
+    def test_explicit_vision_refusal_records_text_only_and_reuses_it(self):
+        shot = evidence.scene_windows([], 4, str(FIXTURE / "上集.mp4"), 1, 0)
+        refusal = Mock(side_effect=evidence.VisionRefused())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(evidence, "frame_content", return_value=[]), \
+                patch.object(evidence, "read_frame_text", return_value={"e1s1": "家书", "ocrOnly": ["e1s1"]}) as ocr:
+            for _ in range(2):
+                row, = evidence.observe(shot, [], Path(tmp), True, "model", Mock(), refusal, Mock())
+                self.assertEqual(row["observationMode"], "ocr")
+                self.assertIn("家书", row["picture"])
+            refusal.assert_called_once()
+            ocr.assert_called_once()
+
     def test_complete_recaps_can_disclose_a_resolved_ending(self):
         prompt = script_spec.build_prompt("最后她收到回信。", complete_story=True)
         self.assertNotIn("不许剧透结局", prompt)
@@ -168,6 +190,7 @@ class StoryTests(unittest.TestCase):
             self.assertEqual(model.call_count, 3)
             self.assertEqual(positive[0]["episode"], 2)
             self.assertIn(scene["dialogue"], model.call_args_list[1].args[0])
+            self.assertIn(story["plot"], model.call_args_list[1].args[0])
             self.assertEqual(opposite[0]["frameFrom"], "unmatched")
             with self.assertRaisesRegex(ValueError, "缺少原片证据"):
                 evidence.require_matches(opposite)
