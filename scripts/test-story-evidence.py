@@ -101,6 +101,17 @@ class StoryTests(unittest.TestCase):
         self.assertTrue(all(r["material"] == row["path"] and 3.25 <= r["start"] < r["sourceEnd"] <= 7.625 for r in edl))
         self.assertEqual(edl[0]["sourceEnd"], edl[1]["start"])
 
+    def test_splits_cross_scene_draft_without_rewriting_confirmed_lines(self):
+        story = {"plot": "先发现信封，最后解释动机"}
+        def row(i, text, ok):
+            return {"no": i, "text": text, "path": "source" if ok else "", "cueText": "证据" if ok else ""}
+        checked = [row(1, "两个场景合成的一句。", False), row(2, "说出了动机。", True)]
+        ask = Mock(side_effect=[{"lines": [r["text"] for r in checked]},
+                                {"repairs": [{"line": 1, "sentences": ["第一场发现信封。", "第二场取走信封。"]}]}])
+        with patch.object(evidence, "sentence_map", side_effect=[checked, checked]):
+            lines = evidence.revise_generated([r["text"] for r in checked], story, None, "model", ask)
+        self.assertEqual(lines, ["第一场发现信封。", "第二场取走信封。", "说出了动机。"])
+
     def test_same_length_edit_and_missing_or_invented_evidence(self):
         scene = evidence.scene_windows([], 4, "下集.mp4", 2, 12)[0]
         scene.update(picture="红信封向右移动", dialogue="信在桌上")

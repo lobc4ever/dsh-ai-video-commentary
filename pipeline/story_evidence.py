@@ -264,7 +264,32 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
         if not isinstance(revised, list) or not revised or not all(isinstance(v, str) and v.strip() for v in revised):
             raise ValueError("根据证据修订文案时模型没有返回有效的句子")
         result.extend(v.strip() for v in revised)
-    return result
+
+    # A rewrite may combine events from different scenes. Repair only those lines,
+    # then let the ordinary evidence gate verify the final wording again.
+    checked = sentence_map(result, story, out, model, ask)
+    missing = [r for r in checked if not r["path"]]
+    if not missing:
+        return result
+    replacements = {}
+    for group in batches([{"line": r["no"], "text": r["text"]} for r in missing], 5000):
+        prompt = ("这些自动生成的解说句找不到一个能证明整句的场景。按原句号逐项修正："
+                  "如果涉及多个时间或地点，把它拆成最多两句，每句只陈述一个场景中可以直接观察的事。"
+                  "删掉跨场景比较、字幕格式、评价和推测，保留原意。只修这些句子，"
+                  "每项保留至少一个有根据的事实。动作与事后解释分别成句。"
+                  '返回 {"repairs":[{"line":1,"sentences":["第一句。","第二句。"]}]}。'
+                  + "\n全片梗概：" + story["plot"] + "\n待修句：" + json.dumps(group, ensure_ascii=False))
+        edits = ask(prompt, model=model).get("repairs")
+        if not isinstance(edits, list):
+            raise ValueError("自动稿拆句未返回 repairs 列表")
+        allowed = {r["line"] for r in group}
+        for item in edits:
+            if not isinstance(item, dict) or item.get("line") not in allowed:
+                continue
+            parts = item.get("sentences")
+            if isinstance(parts, list) and 1 <= len(parts) <= 2 and all(isinstance(p, str) and p.strip() for p in parts):
+                replacements[item["line"]] = [p.strip() for p in parts]
+    return [part for row in checked for part in replacements.get(row["no"], [row["text"]])]
 
 
 def require_matches(rows):
