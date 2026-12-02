@@ -438,12 +438,14 @@ def speech_attributions(lines, rows, scenes):
     positions = {s["id"]: i for i, s in enumerate(scenes)}
     claims = []
     for number, (line, row) in enumerate(zip(lines, rows), 1):
-        if not re.search(r"复述|重述|重复(?:了|着)?(?:这句|他的话|她的话)|称.{0,12}?(?:为|作)", line):
+        relay = re.search(r"转述|替.{1,16}传话", line)
+        if not relay and not re.search(r"复述|重述|重复(?:了|着)?(?:这句|他的话|她的话)|称.{0,12}?(?:为|作)", line):
             continue
         i = positions.get(row.get("sceneId"))
         if i is not None:
+            radius = 3 if relay else 1
             claims.append({"line": number, "text": line, "previous": lines[number-2] if number > 1 else "",
-                           "selected": row["sceneId"], "context": [compact(s) for s in scenes[max(0, i-1):i+2]
+                           "selected": row["sceneId"], "context": [compact(s) for s in scenes[max(0, i-radius):i+radius+1]
                            if s["episode"] == scenes[i]["episode"]]})
     return claims
 
@@ -495,6 +497,8 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
             attribution_prompt = ("只核实所声称的言语行为。把故事设定或审读者的概括写成某角色给出的称呼，"
                            "须指出问题并改为原片中的称呼。声称另一人复述时须有第二次独立发言的证据；"
                            "同一条第一人称对白跨正反打、字幕延续、听者近景或内心疑问均不能证明复述。"
+                           "读信、转述、代传话时，查清哪一位先被点名、哪一句属于下一封信。器名、人名若自动转写"
+                           "与清晰的原片画内字不同，采用画内字；无法确认专名就用有依据的身份称谓。"
                            "如上句已交代同一条原话，请直接删去无依据的复述句。"
                            '逐项检查相邻原片记录，只返回 {"issues":["句号和必要修正"]}。\n'
                            + json.dumps(claims, ensure_ascii=False))
@@ -619,7 +623,7 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
 
 def finalize_story(lines, story, out, model, ask):
     """Check the actual renderable lines. Evidence repairs can erase an ending."""
-    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v5", model, story, lines]) + ".json") if out is not None else None
+    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v6", model, story, lines]) + ".json") if out is not None else None
     cached = read(checkpoint) if checkpoint is not None else None
     if cached and isinstance(cached.get("lines"), list) and cached["lines"]:
         lines = cached["lines"]
