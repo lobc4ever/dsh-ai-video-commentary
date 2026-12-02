@@ -436,6 +436,8 @@ def resolve_references(requests, story, model, ask):
 def story_arc_issues(lines, story, model, ask, matched_rows=None):
     prompt = ("独立审读整部剧的口播稿。只检查实质性缺失和矛盾：初次观看的人能否明白人物是谁、"
               "想得到什么、哪个事件改变决定、真正目的、结局的选择与后果。"
+              "若主角身份参与了因果（例如职业让他识破或核实线索），全篇只称‘男子／有人’会丢失身份。"
+              "若任务是受托传递，要让听众知道谁委托、谁执行、交给哪一方；可以用原片证实的群体称谓。"
               "原片明确交代的核心动机与结局不能只写半截。不要强加固定套路，支线或非必要的片尾不必补。"
               "让第一次听的人听懂方向：‘回去’是回哪，‘送信’是谁托谁送给谁。用前文已建立的关系解析省略的对象，仍无法唯一确定的不要猜。"
               "看后文如何回证先前的到达或决定，区分叙事发生地与拍摄地、展牌来源。"
@@ -505,6 +507,30 @@ def generated_sentences(parts):
             split_sentences(part.replace("；", "。").replace("; ", ". "))]
 
 
+def unique_grounded_rows(lines, rows):
+    """Keep separate facts in a shot, but do not narrate the same quotation twice."""
+    seen = set()
+    result = []
+    for line, row in zip(lines, rows):
+        if not row["path"]:
+            continue
+        clean = re.sub(r"[^\w]", "", line).casefold()
+        scene = row.get("sceneId")
+        keys = {(scene, "line", clean)}
+        # Require an explicit speaker, a speech verb and a substantial verbatim
+        # quote in the same source. Two different replies in one shot must survive.
+        quote = re.match(r"^([他她]).*?(?:说|问|答)[，,：:“‘「『\s]*(.{7,})$", line)
+        if scene and quote:
+            words = re.sub(r"[^\w]", "", quote[2])
+            source = re.sub(r"[^\w]", "", row.get("cueText", ""))
+            if len(words) >= 7 and words in source:
+                keys.add((scene, quote[1], words))
+        if not keys.intersection(seen):
+            result.append((line, row))
+            seen.update(keys)
+    return result
+
+
 def revise_generated(lines, story, out, model, ask, style="", target=0):
     """Audit multi-episode AI narration as a story, then ground its individual lines."""
     multi = len({s["episode"] for s in story.get("scenes", [])}) > 1
@@ -516,18 +542,20 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
 
 def finalize_story(lines, story, out, model, ask):
     """Check the actual renderable lines. Evidence repairs can erase an ending."""
-    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v1", model, story, lines]) + ".json") if out is not None else None
+    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v2", model, story, lines]) + ".json") if out is not None else None
     cached = read(checkpoint) if checkpoint is not None else None
     if cached and isinstance(cached.get("lines"), list) and cached["lines"]:
         lines = cached["lines"]
         if cached.get("verified"):
             return lines
+    rewrite_next = False
     for attempt in range(5):
         rows = sentence_map(lines, story, out, model, ask)
-        supported = [line for line, row in zip(lines, rows) if row["path"]]
-        if not supported:
+        grounded = unique_grounded_rows(lines, rows)
+        if not grounded:
             require_matches(rows)
-        issues = story_arc_issues(supported, story, model, ask, [r for r in rows if r["path"]])
+        supported = [line for line, _ in grounded]
+        issues = story_arc_issues(supported, story, model, ask, [row for _, row in grounded])
         if not issues:
             if supported != lines:
                 # A deleted line may change the subject of the next sentence.
@@ -537,7 +565,8 @@ def finalize_story(lines, story, out, model, ask):
             return supported
         if attempt == 4:
             raise ValueError("已能配画的文案仍未讲清全剧：" + "；".join(issues))
-        if attempt == 2:
+        if attempt == 2 or rewrite_next:
+            rewrite_next = False
             brief = ("局部修订仍未讲清主线。根据完整剧情重新组织一版精简口播。围绕最初诉求、"
                      "改变决定的原因、真实目的与最终选择来写；删掉会让人误会的支线，不要罗列每句台词。"
                      "先把故事讲通顺，下一步会另行选镜。保留原语种；每句只陈述一个动作或决定。"
@@ -573,6 +602,12 @@ def finalize_story(lines, story, out, model, ask):
                 replacements[number] = generated_sentences(parts)
         changed = [s for i, original in enumerate(supported, 1) for s in replacements.get(i, [original])]
         if not changed or changed == supported:
+            # An empty local edit is not a corrected recap. Give the full-draft
+            # rewrite a turn within the same bound before returning a failure.
+            if attempt < 3:
+                rewrite_next = True
+                lines = supported
+                continue
             raise ValueError("全剧审读没有修正缺失的主线：" + "；".join(issues))
         lines = changed
         if checkpoint is not None:

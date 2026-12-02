@@ -126,6 +126,14 @@ class StoryTests(unittest.TestCase):
         self.assertIn("收到回信", ask.call_args.args[0])
         self.assertIn("缺少收信结局", ask.call_args_list[1].args[0])
 
+    def test_one_utterance_is_not_rendered_twice_but_distinct_replies_survive(self):
+        lines = ["她对师傅说，我是来给您送信的。", "她问：您还记得我吗？",
+                 "她抱着信笺对师傅说“我是来给您送信的”。", "他说：我是来给您送信的。",
+                 "她对师傅说，我是来给您送信的。"]
+        shot = {"sceneId": "e1s4", "path": "s.mp4", "cueText": "我是来给您送信的。您还记得我吗？"}
+        selected = evidence.unique_grounded_rows(lines, [shot] * 4 + [dict(shot, sceneId="e2s9")])
+        self.assertEqual([line for line, _ in selected], [lines[i] for i in [0, 1, 3, 4]])
+
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
         def analyze(prompt, **kwargs):
@@ -144,10 +152,11 @@ class StoryTests(unittest.TestCase):
             with patch.object(evidence, "review_story_arc", return_value=(lines, [])), \
                     patch.object(evidence, "repair_generated", return_value=lines), \
                     patch.object(evidence, "story_arc_issues", return_value=gaps), \
-                    patch.object(evidence, "sentence_map", side_effect=[all_rows, good]):
+                    patch.object(evidence, "sentence_map", side_effect=[all_rows, good, good, good, good]):
                 if gaps:
                     with self.assertRaisesRegex(ValueError, "没有修正"):
-                        evidence.revise_generated(lines, story, None, "", Mock(return_value={"edits": []}))
+                        evidence.revise_generated(lines, story, None, "", Mock(return_value={
+                            "edits": [], "lines": [lines[0], lines[2]]}))
                 else:
                     self.assertEqual(evidence.revise_generated(lines, story, None, "", None), [lines[0], lines[2]])
 
