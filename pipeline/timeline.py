@@ -69,7 +69,7 @@ def _chunk(lines: list[dict]) -> list[dict]:
 
 
 def build_edl(lines: list[dict], story: dict, target_ratio: float = 0.45,
-              rate: float = 4.06) -> dict:
+              rate: float = 4.06, matched: bool = False) -> dict:
     prepared = []
     for line in lines:
         text = str(line.get("text") or "").strip()
@@ -79,7 +79,7 @@ def build_edl(lines: list[dict], story: dict, target_ratio: float = 0.45,
         tags = re.findall(r"@(b\d+)", text)
         beat = str(line.get("beat") or "") or (tags[0] if tags else "")
         prepared.append({"text": re.sub(r"@b\d+", "", text).strip(),
-                         "seconds": round(seconds, 3), "beat": beat})
+                         "seconds": round(seconds, 3), "beat": beat, "evidence": line.get("evidence")})
     if not prepared:
         raise ValueError("没有可用句子")
 
@@ -154,12 +154,21 @@ def build_edl(lines: list[dict], story: dict, target_ratio: float = 0.45,
                 extension = min(extra, max(0.0, min(10.0, clip["_span"]) - length))
                 length += extension
                 extra -= extension
+            if matched:
+                length = min(length, clip["_span"])
             plan.append({
                 "track": "CLIP", "duration": round(length, 3),
                 "source": clip.get("episode"), "sourceIn": clip.get("start"),
                 "sourceOut": _ts(clip["_start"] + length), "beat": clip.get("id"),
                 "text": clip.get("title") or str(clip.get("what") or "")[:40],
             })
+        if matched:
+            for line in block["lines"]:
+                row = line["evidence"]
+                plan.append({"track": "COVER", "duration": line["seconds"], "beat": row["sceneId"],
+                             "source": row["episode"], "sourceIn": _ts(row["t"]), "sourceOut": _ts(row["end"]),
+                             "path": row["path"], "text": line["text"]})
+            continue
         plan.append({
             "track": "COVER", "duration": round(block["seconds"], 3),
             "beat": block.get("beat") or (clip.get("id") if clip else ""),
@@ -169,7 +178,7 @@ def build_edl(lines: list[dict], story: dict, target_ratio: float = 0.45,
     # ③ 合并：COVER <1.5s 且前后都是 CLIP → 并进前一段 CLIP（保留后段 beat）
     merged: list[dict] = []
     for row in plan:
-        if (merged and row["track"] == "CLIP" and len(merged) >= 2
+        if (not matched and merged and row["track"] == "CLIP" and len(merged) >= 2
                 and merged[-1]["track"] == "COVER" and merged[-1]["duration"] < MERGE_GAP
                 and merged[-2]["track"] == "CLIP"):
             gap = merged.pop()

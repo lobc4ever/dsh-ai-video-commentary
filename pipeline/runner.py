@@ -40,6 +40,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import story_evidence as evidence
 from asr_inputs import LANG_MAP, cache_key
 
 FFMPEG = os.environ.get("DSH_AI_VIDEO_FFMPEG", "ffmpeg")
@@ -538,12 +539,7 @@ def materials_total_duration(project: dict) -> float:
 
 def parse_episode_number(name: str) -> int | None:
     """从文件名里取集数：`001_剧名-第1集.mp4` / `第12集` / `EP12`。"""
-    stem = Path(str(name or "")).stem
-    for pattern in (r"第\s*(\d{1,4})\s*集", r"\bEP?\s*(\d{1,4})\b", r"^(\d{1,4})[_\-\s\.]"):
-        match = re.search(pattern, stem, flags=re.IGNORECASE)
-        if match:
-            return int(match.group(1))
-    return None
+    return evidence.episode_number(name)
 
 
 def parse_episode_spec(spec: str) -> set[int]:
@@ -2320,9 +2316,7 @@ def asr_stage(project: dict, work: Path, out: Path) -> list[dict]:
             try:
                 material_segments, info = _transcribe(False)
             except Exception as retry_error:  # noqa: BLE001
-                emit(phase="asr", progress=25 + int(15 * index / total),
-                     message=f"转写 {material.get('name')} 仍失败，跳过该素材：{retry_error}")
-                material_segments, info = [], None
+                raise RuntimeError(f"转写失败，无法完整分析：{material['path']}") from retry_error
         results.append({
             "name": material.get("name"),
             "cacheKey": key if info is not None else None,
@@ -2449,7 +2443,7 @@ def build_script_prompt(
     if plot_text.strip():
         rules.append(
             "【剧情卡·已核对（卡上没有的人物、事件、财产方向一律不许写；"
-            "标「待定」的只能写「对方」「那位」）】\n" + plot_text.strip()[:1800]
+            "标「待定」的只能写「对方」「那位」）】\n" + plot_text.strip()
         )
     if learning_text.strip():
         rules.append(learning_text.strip()[:1200])
@@ -3353,8 +3347,12 @@ def ai_script_lines(
                     system=system, reasoning_effort=effort, parser=parser,
                 )
             except Exception as error:  # noqa: BLE001
+                if plot_text:
+                    raise RuntimeError(f"全片文案{label}生成失败") from error
                 emit(phase="script", progress=47, message=f"文案{label}生成失败：{error}")
                 continue
+            if plot_text and not part_lines:
+                raise RuntimeError(f"全片文案第 {index+1} 段没有生成")
             if drama and part_lines:
                 part_lines = assign_beats(part_lines, index + 1, len(chunks))
             if config.get("highQuality"):
@@ -3390,6 +3388,8 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
     config = project.get("config", {})
     source_mode = str(config.get("sourceMode") or "auto").lower()
     target_chars, target_source = resolve_target_chars(project)
+    if project.get("_story") and target_source != "config":
+        target_chars = min(target_chars, max(1, round(materials_total_duration(project) * CHARS_PER_SECOND)))
     # 文案时长估算要跟实际语速一致（短剧爆款档带 atempo，否则提示的时长会偏长 40%）
     cps = CHARS_PER_SECOND
     if is_drama_viral(config) and _DRAMA_OK:
@@ -3465,7 +3465,8 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
 
     # 剧情卡：短剧档先把「谁是谁、谁给了谁什么」钉死，再让模型动笔。
     # 失败/为空都只降级，prompt 退回旧行为，绝不让出片卡在识别上。
-    plot_text = ""
+    whole_story = project.get("_story", {}).get("plot", "")
+    plot_text = evidence.WRITING_RULE + "\n" + whole_story if whole_story else ""
     card: dict = {}
     if _PLOT_OK and is_short_drama_style(config) and transcript:
         try:
@@ -3486,7 +3487,7 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
             if card_is_empty(card):
                 emit(phase="script", progress=44, message="剧情卡为空，按通用规则写")
             else:
-                plot_text = plot_block(card)
+                plot_text += "\n" + plot_block(card)
                 emit(
                     phase="script",
                     progress=44,
@@ -3521,12 +3522,14 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
                                            out, facts=facts, plot_text=plot_text,
                                            learning_text=learning_block())
             # 全解说长剧档：分章生成已经保证覆盖全剧，再走「超长就裁句」会把结局砍掉
-            if not (is_drama_viral(config) and _DRAMA_OK
+            if not whole_story and not (is_drama_viral(config) and _DRAMA_OK
                     and is_full_story(materials_total_duration(project))):
                 lines = enforce_target(lines, target_chars, transcript_text, str(config.get("model") or ""), config)
             source = "ai"
         except Exception as error:  # noqa: BLE001
             emit(phase="script", progress=48, message=f"AI 文案失败：{error}")
+            if whole_story:
+                raise RuntimeError("全片剧情已分析，写稿失败，请重试") from error
             lines = transcript_fallback_lines(transcript, target_chars)
             fallback_chars = text_chars(lines)
             emit(phase="script", progress=49, message=f"AI 文案失败，已用转写原文兜底（{fallback_chars} 字）")
@@ -3651,6 +3654,15 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
                 emit(phase="script", progress=56,
                      message=f"定向修复：重写 {repaired} 句（超长 / 密度超载 / 同主语开场）")
 
+    if whole_story and source == "ai":
+        import review_flow
+        original = [part for line in lines for part in review_flow.narration_sentences(line["text"])]
+        model = config.get("model") or os.environ.get("DSH_AI_VIDEO_TEXT_MODEL") or "deepseek-account/deepseek-flash"
+        revised = evidence.revise_generated(original, project["_story"], out, model, review_flow.llm_json,
+                                            resolve_writing_style(config)["name"], target_chars)
+        if revised != [line["text"] for line in lines]:
+            lines = [{"text": text} for text in revised]
+
     # 字数自动确认：按 skill 口径数一遍（字数 / 时长 / 偏差 / 超长句 / 极限词），超 15% 就地裁
     narration: dict = {}
     if lines:
@@ -3658,7 +3670,7 @@ def script_stage(project: dict, transcript: list[dict], out: Path) -> dict:
             from skill_duanju import wordcount as _skill_words
             target_seconds = float(target_chars) / max(0.1, cps)
             narration = _skill_words.verify(_skill_words.lines_text(lines), target_seconds, cps=cps)
-            if narration.get("deviation", 0) > 0.15:
+            if not whole_story and narration.get("deviation", 0) > 0.15:
                 keep = int(round(target_chars * 1.05))
                 trimmed = trim_lines(lines, keep)
                 if trimmed and len(trimmed) < len(lines):
@@ -4844,8 +4856,10 @@ def pinned_matches_script(pinned: list[dict], cues: list[dict]) -> bool:
     """对应表必须和当前文案逐句一致；增删改任何一句都使整表失效。"""
     if not pinned or not cues:
         return False
-    expected = [normalize_text(row.get("text") or "") for row in pinned]
-    current = [normalize_text(text) for text in _script_lines_from_cues(cues)]
+    def spoken(text):
+        return "".join(ch for ch in str(text).casefold() if ch.isalnum())
+    expected = [spoken(row.get("text") or "") for row in pinned]
+    current = [spoken(text) for text in _script_lines_from_cues(cues)]
     return bool(all(expected) and all(current)) and expected == current
 
 
@@ -7287,7 +7301,7 @@ def _v3_match_stage(
     return edl, timeline_cues, summary
 
 
-def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict], out: Path) -> tuple[list[dict], list[dict], dict]:
+def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict], out: Path, grounded=None) -> tuple[list[dict], list[dict], dict]:
     """按进度均摊素材生成 EDL，并重算时间轴（含 hook / 原声穿插）。"""
     emit(phase="match", progress=72, message="文案与素材匹配")
     config = project.get("config", {})
@@ -7302,22 +7316,39 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
     total = max(1, len(cues))
     materials_len = len(materials)
 
-    pinned = load_pinned_shots(out)
+    pinned = grounded if grounded is not None else load_pinned_shots(out)
     anchors = {}
+    row_start = {}
+    source_rows = {}
+    fps = int(config.get("fps") or 25)
+    if grounded is not None and not pinned_matches_script(pinned, cues):
+        raise ValueError("确认的镜头与当前配音句子不一致")
     if pinned_matches_script(pinned, cues):
         sentences = sorted({int(cue.get("sentence", i)) for i, cue in enumerate(cues)})
         for sentence, row in zip(sentences, pinned):
             matches = [i for i, material in enumerate(materials) if Path(material["path"]) == Path(row["path"])]
-            if not matches:
-                matches = [i for i, material in enumerate(materials) if Path(material["path"]).name == row["name"]]
+            if not matches and grounded is None:
+                matches = [i for i, material in enumerate(materials) if Path(material["path"]).name == (row.get("epName") or row.get("name"))]
             if len(matches) != 1:
                 raise ValueError(f"无法定位确认过的素材：{row['path']}")
-            anchors[sentence] = (matches[0], row["t"])
+            anchors[sentence] = (matches[0], row["t"], row.get("end"))
+            row_start[sentence] = row["t"]
+            source_rows[sentence] = row
 
+    sentence_seconds = {}
+    if grounded:
+        for i, cue in enumerate(cues):
+            number = int(cue.get("sentence", i))
+            sentence_seconds[number] = sentence_seconds.get(number, 0) + effective_cue_duration(cue)
     edl: list[dict] = []
     if config.get("hotOpening"):
-        edl.append(make_hook(materials, windows, cursors))
-        emit(phase="match", progress=73, message="插入 3 秒原片爆款开头")
+        hook = make_hook(materials, windows, cursors)
+        if grounded:
+            row = grounded[0]
+            hook.update(material=row["path"], name=row["epName"], start=row["t"],
+                        duration=min(HOOK_DURATION, row["end"]-row["t"]), sceneId=row["sceneId"])
+        edl.append(hook)
+        emit(phase="match", progress=73, message="插入原片开头")
 
     # 原声穿插间隔自适应：长片每 6 句一次（144 句 → 24 段），
     # 短视频缩到 3 句一次，避免 4~8 句的项目完全没有原片穿插。
@@ -7327,9 +7358,19 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
         sentence = int(cue.get("sentence", index))
         duration = effective_cue_duration(cue)
         if sentence in anchors:
-            slot, anchor = anchors[sentence]
-            start = round(max(0.0, min(anchor, float(materials[slot]["duration"]) - duration)), 3)
-            anchors[sentence] = (slot, start + duration)
+            slot, anchor, source_end = anchors[sentence]
+            limit = float(materials[slot]["duration"])
+            if source_end is not None and grounded:
+                # Share a scene between a sentence's subtitle cues without seeking past its last frame.
+                limit = min(limit, source_end)
+                start = anchor
+                span = limit - row_start[sentence]
+                advance = duration * span / sentence_seconds[sentence]
+                next_anchor = min(limit, anchor + advance)
+            else:
+                start = round(max(0.0, min(anchor, limit - duration)), 3)
+                next_anchor = start + duration
+            anchors[sentence] = (slot, next_anchor, source_end)
             cursors[slot] = start + duration
         else:
             slot = min(materials_len - 1, int(index * materials_len / total))
@@ -7343,9 +7384,18 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
             "start": start,
             "duration": duration,
         })
+        if grounded is not None:
+            edl[-1]["sourceEnd"] = anchors[sentence][1]
+            edl[-1]["sceneId"] = source_rows[sentence].get("sceneId")
+            edl[-1]["evidence"] = source_rows[sentence].get("cueText")
         if insert and (index + 1) % insert_interval == 0:
             next_slot = min(materials_len - 1, int((index + 1) * materials_len / total))
-            piece = place_original(windows, cursors, next_slot)
+            if grounded:
+                row = source_rows[sentence]
+                next_slot = slot
+                piece = row["t"], min(3.0, row["end"]-row["t"])
+            else:
+                piece = place_original(windows, cursors, next_slot)
             if piece:
                 edl.append({
                     "kind": "original",
@@ -7419,6 +7469,17 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
 
 def match_stage(project: dict, cues: list[dict], transcript: list[dict], out: Path) -> tuple[list[dict], list[dict], dict]:
     """v3：有转写走语义镜头匹配；无转写（custom/none/render-only）退化为旧均摊逻辑。"""
+    story = project.get("_story")
+    if story:
+        import review_flow
+        lines = _script_lines_from_cues(cues)
+        pinned = evidence.read(out / "pinned_shots.json") or {}
+        if pinned.get("storyKey") == evidence.digest(story) and pinned_matches_script(pinned.get("rows") or [], cues):
+            rows = pinned["rows"]
+        else:
+            rows = evidence.sentence_map(lines, story, out, project["config"].get("model") or os.environ.get("DSH_AI_VIDEO_TEXT_MODEL") or "deepseek-account/deepseek-flash", review_flow.llm_json)
+        evidence.require_matches(rows)
+        return _legacy_match_stage(project, cues, transcript, out, grounded=rows)
     segments, offsets, total_source = build_source_index(project, transcript)
     if segments:
         return _v3_match_stage(project, cues, transcript, out, segments, offsets, total_source)
@@ -7632,7 +7693,9 @@ def _mask_filtergraph(base: str, rect: dict, width: int) -> str:
     mask_w, mask_h = int(rect["w"]), int(rect["h"])
     mask_x, mask_y = int(rect["x"]), int(rect["y"])
     if str(rect.get("mode") or "blur") == "blur":
-        mask_chain = f"crop={mask_w}:{mask_h}:{mask_x}:{mask_y},boxblur=12:2"
+        # yuv420p chroma planes are half-size; thin subtitle masks need a smaller radius.
+        radius = min(12, max(0, (min(mask_w, mask_h)-1) // 4))
+        mask_chain = f"crop={mask_w}:{mask_h}:{mask_x}:{mask_y},boxblur={radius}:2"
     else:
         divisor = max(6, int(round(width / 72)))
         tiny_w = max(2, mask_w // divisor)
@@ -7726,15 +7789,24 @@ def slice_clips(
             FFMPEG, "-y", "-ss", f"{float(item['start']):.3f}",
             "-i", item["material"],
         ]
+        video_filter = base
+        if item.get("sourceEnd") is not None:
+            span = max(1/fps, float(item["sourceEnd"]) - float(item["start"]))
+            # Stop reading at the approved scene boundary. Hold the last picture for long narration.
+            cmd[-2:-2] = ["-t", f"{span:.6f}"]
+            video_filter = f"setpts={(frames/fps)/span:.7f}*(PTS-STARTPTS)," + video_filter
+            video_filter += f",tpad=stop_mode=clone:stop_duration={frames/fps:.6f}"
         rect = mask_for(index)
         if rect:
-            cmd += ["-filter_complex", _mask_filtergraph(base, rect, width), "-map", "[out]"]
+            cmd += ["-filter_complex", _mask_filtergraph(video_filter, rect, width), "-map", "[out]", "-map", "0:a:0?"]
         else:
-            cmd += ["-vf", base]
+            cmd += ["-vf", video_filter]
         _kind = str(item.get("kind") or "").lower()
         _span = frames / fps
         _fade = min(0.12, max(0.05, _span / 6))
         _af = f"atrim=duration={_span:.4f},asetpts=PTS-STARTPTS,aresample=44100"
+        if item.get("sourceEnd") is not None:
+            _af += f",apad,atrim=duration={_span:.4f}"
         if _kind == "original":
             # 原声段淡入淡出：穿插处不再硬切爆音（解说段不加，免得削掉字头）
             _af += (f",afade=t=in:st=0:d={_fade:.3f}"
@@ -8746,6 +8818,38 @@ def _write_jianying_package(project_dir: Path, package: Path) -> dict:
 # main
 # ═══════════════════════════════════════════════════════════════════════════
 
+def prepare_project_story(project, transcript, out, *, resume=False):
+    """Use the same scene observer and whole-film synthesis as the six-step workflow."""
+    import review_flow as review
+    paths = [m["path"] for m in project["materials"]]
+    signature = evidence.sources(paths)
+    state = {"materials": paths, "video": paths[0], "copyModel": project["config"].get("model") or "",
+             "vlm": project["config"].get("vlm", True), "visionModel": project["config"].get("visionModel")}
+    cache = out / "story_context.json"
+    story = evidence.read(cache)
+    source_key = evidence.digest([transcript, state, review.vision_model(state)])
+    if story and story.get("sources") == signature and (story.get("inputKey") == source_key or (resume and not story.get("inputKey"))):
+        return story
+    directory = out / "story-analysis"
+    directory.mkdir(exist_ok=True)
+    transcript_by_path = {item["path"]: item.get("segments") or [] for item in transcript}
+    cues = []
+    offset = 0
+    for material in project["materials"]:
+        for segment in transcript_by_path.get(material["path"], []):
+            cues.append({**segment, "start": offset + segment["start"], "end": offset + segment["end"]})
+        offset += float(material.get("duration") or review.probe(material["path"])["duration"])
+    (directory / "01-transcript.srt").write_text(review.srt_from_segments(cues), encoding="utf-8")
+    emit(phase="script", progress=41, message="分析全片场景、对白和结尾")
+    review.stage_shots(state, directory, {})
+    review.stage_timeline(state, directory, {})
+    review.stage_plot(state, directory, {})
+    story = evidence.read(directory / "story_context.json")
+    story["inputKey"] = source_key
+    evidence.save(cache, story)
+    return story
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", required=True)
@@ -8794,6 +8898,7 @@ def main() -> int:
             cues = cues_payload.get("cues") if isinstance(cues_payload, dict) else cues_payload
             if not cues:
                 raise RuntimeError("现有 cues.json 没有字幕，无法重新匹配")
+            project["_story"] = prepare_project_story(project, transcript, out, resume=True)
             edl, timeline_cues, timeline = match_stage(project, cues, transcript, out)
             if MODE == "rematch":
                 emit(phase="done", progress=100,
@@ -8813,6 +8918,7 @@ def main() -> int:
             materials_info = probe_stage(project, out)
             transcript_path = out / "transcript.json"
             transcript = json.loads(transcript_path.read_text("utf-8")) if transcript_path.exists() else []
+            project["_story"] = prepare_project_story(project, transcript, out, resume=True)
             review = json.loads(review_file.read_text("utf-8"))
             texts = review.get("lines") or []
             review_chars = []
@@ -8846,6 +8952,7 @@ def main() -> int:
                      message=f"复用上次转写（{len(transcript)} 个素材，forceAsr 可强制重转）")
             else:
                 transcript = asr_stage(project, work, out)
+            project["_story"] = prepare_project_story(project, transcript, out)
             script = script_stage(project, transcript, out)
 
         publish = build_publish(project, script, config)
@@ -8882,6 +8989,17 @@ def main() -> int:
             )
             return 0
 
+        import review_flow
+        script["lines"] = [{**line, "text": part} for line in script["lines"]
+                           for part in review_flow.narration_sentences(line["text"])]
+        texts = [line["text"] for line in script["lines"]]
+        pins = evidence.read(out / "pinned_shots.json") or {}
+        story_key = evidence.digest(project["_story"])
+        if pins.get("storyKey") != story_key or [r.get("text") for r in pins.get("rows") or []] != texts:
+            model = config.get("model") or os.environ.get("DSH_AI_VIDEO_TEXT_MODEL") or "deepseek-account/deepseek-flash"
+            pins = {"storyKey": story_key, "rows": evidence.sentence_map(texts, project["_story"], out, model, review_flow.llm_json)}
+        evidence.require_matches(pins["rows"])
+        evidence.save(out / "pinned_shots.json", pins)
         cues = tts_stage(project, script, work, out)
         edl, timeline_cues, timeline = match_stage(project, cues, transcript, out)
         artifacts = render_stage(

@@ -23,7 +23,7 @@ test('review and project HTTP contracts', async (t) => {
   process.env.DSH_AI_VIDEO_GATEWAY_KEY = 'local-test'
   t.after(() => rm(temp, { recursive: true, force: true }))
   await mkdir(join(pkg, 'pipeline'), { recursive: true })
-  for (const name of ['dsh', 'lib', 'package.json', 'pipeline/review_flow.py', 'pipeline/asr_inputs.py',
+  for (const name of ['dsh', 'lib', 'package.json', 'pipeline/review_flow.py', 'pipeline/story_evidence.py', 'pipeline/story_graph.py', 'pipeline/asr_inputs.py',
     'pipeline/voice_clone.py', 'pipeline/highlight.py', 'pipeline/recut.py']) {
     await cp(join(repo, name), join(pkg, name), { recursive: true })
   }

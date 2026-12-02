@@ -10,14 +10,16 @@ DSH 工作台插件：**AI 智能视频解说**。本地管线（faster-whisper 
 输入 ≤30 个本地视频（总时长 ≤180 分钟），一键产出解说成片：
 
 1. **素材转写**：faster-whisper（CPU int8）。档位由「素材索引质量」决定：常规→`small`、精细→`medium`、极致→`large-v3`；也可显式指定（`whisperModel≠auto` 时优先）。
-2. **AI 解说文案**：转写 → DSH 本地网关（`http://127.0.0.1:8326/v1`）。13 种写作手法 × 12 种文案风格 × 22/12 语种；分块生成（900 字/块，高质量模式 600）、`finish_reason=length` 自动放大重试、字数强制落在目标 0.75–1.3 倍；`targetChars=0` 时按素材总秒 ×0.75（600–15000 字）自动推算。支持「自定义文案」「仅生成文案」。
+2. **AI 解说文案**先读取每集的镜头观察与对白，整理全片事件、转折和结尾动机。六步工作流和自动出片共用这份梗概，再按所选风格写稿。支持自定义文案和仅生成文案。
    - **短剧爆款解说（drama_viral）**：按抖音 2–3 分钟高完播短剧解说标定的独立档位——8 段式结构、倒叙钩子、句均 12 字、每百字 3+ 推进词、原声只在爆点处穿插、后期 atempo 1.18 提速。规格与评分口径见 [`docs/短剧爆款解说规格.md`](docs/短剧爆款解说规格.md)；每次生成写 `output/style_report.json` 并打风格分，也可 `python pipeline/style_eval.py <script.json>` 单独对表。
 3. **配音**：edge-tts 12 音色（含粤语/台湾腔），语速/音量/音调可调，并发 4 路，保序时间轴，逐句失败重试 3 次后静音占位并告警；支持 `/tts/preview` 单句试听。
 4. **字幕**：`build_ass` 全参数化——字体、字号（画布高 4.5%/5.74%/7%）、颜色、描边（0–6）、位置（底/中/顶 → Alignment 2/5/8）、每行字数、双语（译文 `\N` 源文）；PlayRes 随画布。
-5. **素材匹配**：按文案进度**均摊到全部素材**（`bucket=⌊k/n×素材数⌋`，同素材内顺序游标、越界回绕），长片不再只消耗前几个素材。
+5. **逐句配画**在所有集的场景中检索最终解说词，记录源文件、集内起止时间和直接证据。缺少证据的句子显示为待确认，改稿或手动选镜后可继续渲染。
 6. **原片穿插**：EDL 交替 `narration`（静音原轨）与 `original`（保留原声，2.5–4.0s；长片每 6 句、短片每 3 句）；`hotOpening` 在片头插 3s 原片高光；`trimIntroOutro` 裁掉每个素材片头尾 `min(3s, 时长×10%)`。
 7. **背景音乐**：`none` / `builtin`（ffmpeg lavfi 合成 tension/warm/pulse 三套铺底）/ `file`（本地文件）；音量、淡入淡出、sidechain 自动闪避可关。`file` 模式下额外提供**曲库列表**：内置 `assets/bgm/*.mp3` 与数据目录 `bgm/` 两处合并，支持按曲名搜索、点选即用、单曲试听。
 8. **成片**：切片 → 拼接 → 烧字幕 → 混音 → `output/final.mp4`；画布 4 版式 × 2 分辨率（16:9 / 9:16 / 1:1 / 4:3 × 1080P/720P），25/30fps；`exportDir` 指定时自动复制一份出去。
+
+两集调包样片位于 [scripts/fixtures/envelopes](scripts/fixtures/envelopes)。运行 `python scripts/test-story-evidence.py` 可检查工作流回归。配好 FFmpeg、FFprobe 和 DSH 网关后，加 `--live` 可用真实模型复查调包动作、等长反向改稿和删镜头对照。
 
 产物（9 项）：`final.mp4`、`subtitles.ass`、`script.json`、`transcript.json`、`edl.json`、`cues.json`、`timeline.json`、`cover.jpg`、`materials.json`。
 

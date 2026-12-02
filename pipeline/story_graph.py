@@ -75,11 +75,11 @@ BEAT_PROMPT = """你在给短剧做**逐场拆解**，输出能被剪辑机读�
 
 
 def _ts_to_seconds(text: str) -> float:
-    match = re.search(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})", str(text or ""))
+    match = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d)(?:[.,](\d{1,3}))?", str(text or "").strip())
     if not match:
-        return 0.0
+        raise ValueError(f"无效时间码：{text!r}")
     hour, minute, second, ms = match.groups()
-    return int(hour) * 3600 + int(minute) * 60 + int(second) + int(ms) / 1000.0
+    return int(hour)*3600 + int(minute)*60 + int(second) + int((ms or "0").ljust(3, "0"))/1000
 
 
 def _seconds_to_ts(value: float) -> str:
@@ -252,6 +252,7 @@ def extract(subtitle_text: str, pictures: list[str] | None = None, llm=None,
     merged = {"characters": [], "relations": [], "beats": [], "genre_scores": {}}
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
+    completed = set()
     errors: list[str] = []
 
     def run_chunk(item: tuple[int, str]) -> dict:
@@ -267,6 +268,7 @@ def extract(subtitle_text: str, pictures: list[str] | None = None, llm=None,
                 )
                 if data.get("beats"):
                     log(f"  第 {offset}/{len(chunks)} 段：{len(data.get('beats') or [])} 拍")
+                    completed.add(offset)
                     return data
                 errors.append(f"第 {offset} 段返回空 beats")
             except Exception as error:  # noqa: BLE001
@@ -285,6 +287,9 @@ def extract(subtitle_text: str, pictures: list[str] | None = None, llm=None,
                 except (TypeError, ValueError):
                     continue
 
+    failed = sorted(set(range(1, len(chunks)+1)) - completed)
+    if failed:
+        raise RuntimeError(f"拆场未完整覆盖，失败分段：{failed}。{errors[-1] if errors else ''}")
     if not merged["beats"]:
         reason = errors[0] if errors else "模型没返回 beats"
         raise RuntimeError(f"没拆出任何 beat（{len(chunks)} 段全部失败，原因：{reason}）")
@@ -460,7 +465,15 @@ def render_beat_block(story: dict, limit: int = 26) -> str:
     lines = ["", "## 可用剧情积木（**已按时间正序**，写稿必须按这个顺序推进；`@bXX` 是引用标记）"]
     # 剧情连贯优先：按 (集数, 时间码) 正序，不再按重要度重排（重排=写出来必然乱序）
     ranked = sorted(story["beats"], key=lambda beat: (int(beat.get("episode") or 1), str(beat.get("start") or "")))
-    for beat in ranked[:limit]:
+    if len(ranked) > limit:
+        # Cover the complete arc and always include its named opening and ending.
+        drama = story.get("drama") or {}
+        must = {drama.get("hook_beat"), drama.get("cliff_beat"), ranked[0]["id"], ranked[-1]["id"]}
+        chosen = {i for i, b in enumerate(ranked) if b["id"] in must}
+        for i in range(limit):
+            chosen.add(round(i * (len(ranked)-1) / max(1, limit-1)))
+        ranked = [ranked[i] for i in sorted(chosen)]
+    for beat in ranked:
         mark = "★" if beat["importance"] >= 4 else ("·" if beat["importance"] >= 3 else " ")
         line = f"{mark} @{beat['id']} [{beat['start'][:8]}] {beat['what']}"
         if beat["line"]:

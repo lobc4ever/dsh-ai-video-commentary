@@ -669,27 +669,6 @@ async function runReviewJson(action, spec, { timeoutMs = 180000 } = {}) {
 }
 
 
-// 把「文案 ↔ 画面」对应表落到项目里，渲染端（runner）按它剪，不再重新匹配
-async function writePinnedShots(runId, projectId, style) {
-  if (!projectId) return null
-  try {
-    const map = await runReviewJson('copy-map', { runId, style: style || '' }, { timeoutMs: 180000 })
-    if (!map || map.ok === false || !Array.isArray(map.rows) || !map.rows.length) return null
-    const outDir = join(projectDir(projectId), 'output')
-    await mkdir(outDir, { recursive: true })
-    const file = join(outDir, 'pinned_shots.json')
-    const rows = map.rows.map((row) => ({
-      no: row.no, path: row.path, t: row.t, text: row.text,
-      episode: row.episode, beat: row.beat, frameFrom: row.frameFrom
-    }))
-    await writeFile(file, JSON.stringify({ runId, style: map.style || style || '', rows }, null, 1), 'utf8')
-    return file
-  } catch (error) {
-    console.error('[ai-video] pinned_shots 写入失败:', String(error?.message || error))
-    return null
-  }
-}
-
 function spawnReviewStage(runId, stage, params) {
   const specFile = join(DATA_ROOT, `.review-stage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`)
   const spec = { action: 'stage', runId, stage, ...(params || {}) }
@@ -1715,7 +1694,7 @@ async function handleApi(req, res) {
             style: body.style || '',
             projectDir: projectId ? projectDir(projectId) : ''
           }
-          const applied = await runReviewJson('apply', spec, { timeoutMs: 60000 })
+          const applied = await runReviewJson('apply', spec, { timeoutMs: 1800000 })
           if (applied.ok === false) return sendJson(res, 400, applied)
           if (projectId) {
             await updateProject(projectId, (project) => {
@@ -1723,8 +1702,7 @@ async function handleApi(req, res) {
             })
           }
           // 确认文案的同时把「每句 → 哪一帧」写死，渲染端照它剪
-          const pinnedFile = await writePinnedShots(runId, projectId, body.style || '')
-          return sendJson(res, 200, { ...applied, projectId, pinned: pinnedFile, next: 'render-from-review' })
+          return sendJson(res, 200, { ...applied, projectId, next: 'render-from-review' })
         } catch (error) {
           return sendJson(res, 400, { ok: false, error: String(String(error?.message ?? error)) })
         }
@@ -1761,7 +1739,7 @@ async function handleApi(req, res) {
         const body = method === 'POST' ? await readBody(req).catch(() => ({})) : {}
         const style = body.style || url.searchParams.get('style') || ''
         try {
-          const result = await runReviewJson('copy-map', { ...(body || {}), runId, style }, { timeoutMs: 180000 })
+          const result = await runReviewJson('copy-map', { ...(body || {}), runId, style }, { timeoutMs: 1800000 })
           return sendJson(res, result.ok === false ? 400 : 200, result)
         } catch (error) {
           return sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -2101,12 +2079,6 @@ async function handleApi(req, res) {
       if (action === 'resume' && method === 'POST') {
         const reviewPath = join(projectDir(id), 'output', 'script_review.json')
         if (!existsSync(reviewPath)) return sendJson(res, 400, { error: '先保存脚本' })
-        // 没有对应表就按当前剧本回推一份，保证成片与预览一致
-        if (!existsSync(join(projectDir(id), 'output', 'pinned_shots.json'))) {
-          const review = await readFile(reviewPath, 'utf8').then((text) => JSON.parse(text)).catch(() => null)
-          const runIdForMap = review?.runId
-          if (runIdForMap) await writePinnedShots(runIdForMap, id, review?.style || '')
-        }
         const runningJob = jobs.get(id)
         if (runningJob?.proc && runningJob.proc.exitCode === null) {
           return sendJson(res, 409, { error: '任务正在运行' })

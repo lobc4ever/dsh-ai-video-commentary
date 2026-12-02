@@ -4211,7 +4211,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
     }
   }
 
-  // 说明：文案↔画面只能由后端算（要按台词反查字幕时间码、按文件名对集、保证画面单调）。
+  // 预览与渲染共享后端确认的逐句源片区间。
   // 前端另算一份必然会错配，所以接口不可用时只提示，不显示错的画面。
 
   // 打开某一句的画面预览：从该句锚点前 1.5 秒起播
@@ -4808,8 +4808,11 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
                         {(group.text || '').slice(0, 90)}{(group.text || '').length > 90 ? '…' : ''}
                       </div>
                       <div className="thint" style={{ fontSize: 11.5, marginTop: 3 }}>
-                        画面：ep{group.episode}（{group.epName}）@ {Number(group.start).toFixed(1)}s
-                        · 连播 {Number(group.duration).toFixed(1)}s · 盖 {group.lines} 句 / {group.chars} 字（解说约 {group.seconds}s）
+                        {group.path ? <>
+                          {group.matchSource === 'visual' ? '画面证据' : group.matchSource === 'dialogue' ? '对白证据' : '手选画面'}
+                          {' · '}{group.epName} @ {Number(group.start).toFixed(1)}–{Number(group.end).toFixed(1)}s
+                          {group.cueText && <div>{group.cueText}</div>}
+                        </> : '待确认 · 未找到支持这句话的镜头'}
                         {group.fixed ? <span style={{ color: '#4dd4a4' }}> · 已手调</span> : null}
                       </div>
                       <div style={{ display: 'flex', gap: 4, marginTop: 4, flexWrap: 'wrap' }}>
@@ -4855,7 +4858,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
                     <div className="thint" style={{ marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <span>画面：ep{row.episode || '?'}{row.epName ? `（${row.epName}）` : ''} @ {Number(row.t || 0).toFixed(1)}s</span>
                       {row.cueText ? <span style={{ color: '#8fb8ff' }}>「{String(row.cueText).slice(0, 18)}」</span> : null}
-                      {copyPreview.from === 'group' ? <span style={{ color: '#8fb8ff' }}>· 整段连播</span> : null}
+                      {copyPreview?.from === 'group' ? <span style={{ color: '#8fb8ff' }}>· 整段连播</span> : null}
                       {row.frameFrom === 'group' ? <span style={{ color: '#8fb8ff' }}>· 段内取画面</span>
                         : row.frameFrom === 'cue' ? <span style={{ color: '#4dd4a4' }}>· 台词命中</span>
                         : row.frameFrom === 'near' ? <span style={{ color: '#ffb454' }}>· 按剧情位置补（无对应台词）</span>
@@ -4944,8 +4947,8 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
                     正在核对的文案：<br />{copyPreview.text}
                   </div>
                   <div className="thint" style={{ fontSize: 11 }}>
-                    画面来源：{copyPreview.from === 'line' ? '按台词定位' : copyPreview.from === 'beat' ? '按拍时间码' : '无锚点'}
-                    。播到锚点后 4.5 秒自动停；不像就点 ◀ ▶ 找前后画面。
+                    画面来源：{{ visual: '可见动作或状态', dialogue: '片中对白', manual: '手动指定' }[copyPreview.from] || '已选镜头'}
+                    {copyPreview.end > 0 && ' · 播至所选片段结尾'}
                   </div>
                 </div>
               ) : (

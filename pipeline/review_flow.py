@@ -35,6 +35,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+import story_evidence as evidence
 from asr_inputs import LANG_MAP, cache_key
 
 # ── 环境 ────────────────────────────────────────────────────────────────────
@@ -307,7 +308,8 @@ def probe(path: str) -> dict:
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
         )
         data = json.loads(result.stdout or "{}")
-        info: dict = {"bytes": int((data.get("format") or {}).get("size") or 0)}
+        info: dict = {"bytes": int((data.get("format") or {}).get("size") or 0),
+                      "has_audio": any(s.get("codec_type") == "audio" for s in data.get("streams", []))}
         duration = (data.get("format") or {}).get("duration")
         if duration:
             info["duration"] = round(float(duration), 3)
@@ -355,8 +357,8 @@ def asr_transcribe(audio: Path, language: str = "zh") -> str:
         data = json.loads(response.read().decode("utf-8", "replace"))
     if data.get("srt"):
         return str(data["srt"])
-    segments = data.get("segments") or []
-    if not segments:
+    segments = data.get("segments")
+    if not isinstance(segments, list):
         raise RuntimeError(f"ASR 没有返回 segments：{str(data)[:200]}")
     return srt_from_segments(segments)
 
@@ -527,7 +529,7 @@ def grab_frame(video: str, at: float, target: Path) -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         _run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, at):.3f}",
-                        "-i", video, "-frames:v", "1", "-q:v", "3", str(target)],
+                        "-i", video, "-frames:v", "1", "-vf", "scale=640:640:force_original_aspect_ratio=decrease", "-q:v", "3", str(target)],
                        capture_output=True, timeout=180, check=True)
         return target.is_file() and target.stat().st_size > 0
     except Exception:  # noqa: BLE001
@@ -586,11 +588,8 @@ def strip_beat_tags(text: str) -> str:
 
 
 def _srt_seconds(stamp: str) -> float:
-    match = re.match(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})", str(stamp or ""))
-    if not match:
-        return 0.0
-    hour, minute, second, ms = match.groups()
-    return int(hour) * 3600 + int(minute) * 60 + int(second) + int(ms) / 1000.0
+    from story_graph import _ts_to_seconds
+    return _ts_to_seconds(stamp)
 
 
 def _srt_stamp(value: float) -> str:
@@ -645,11 +644,13 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
             live(100 * (index - 1) / max(1, len(materials)),
                  f"第 {index}/{len(materials)} 集：{path.name}", )
             if not path.is_file():
-                log.append(f"  第 {index} 集素材不存在，跳过：{path.name}")
-                continue
+                raise FileNotFoundError(f"第 {index} 集素材不存在：{path}")
             key = cache_key(path, ASR_URL, language)
             cached = cache_dir / f"{key}.srt"
-            if not force and state.get("reuseAsr", True) and cached.is_file() and cached.stat().st_size:
+            info = probe(str(path))
+            if info.get("has_audio") is False:
+                body = ""
+            elif not force and state.get("reuseAsr", True) and cached.is_file():
                 body = cached.read_text(encoding="utf-8-sig")
                 hit += 1
                 log.append(f"  第 {index} 集复用缓存：{path.name}")
@@ -668,12 +669,12 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
                     audio.unlink(missing_ok=True)
                     temporary.unlink(missing_ok=True)
                 log.append(f"  第 {index} 集转写完成 {time.time() - started:.1f}s：{path.name}")
-            duration = float(probe(str(path)).get("duration") or 0) or (max(
+            duration = float(info.get("duration") or 0) or (max(
                 (_srt_seconds(m.group(0)) for m in re.finditer(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}", body)), default=0.0))
             body = _shift_srt(body.strip(), offset)
             blocks.append(f"# 视频 {index}: {path.name}\n\n{body}")
             log.append(f"  第 {index} 集从 {_srt_stamp(offset)} 起算（本集 {duration:.1f}s）")
-            offsets.append({"index": index, "name": path.name, "offset": round(offset, 3),
+            offsets.append({"index": index, "path": str(path), "name": path.name, "offset": round(offset, 3),
                             "duration": round(duration, 3)})
             offset += duration
         if not blocks:
@@ -681,7 +682,7 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
         target.write_text("\n\n".join(blocks), encoding="utf-8")
         state["episodeOffsets"] = offsets
         origin = f"本地 ASR（{len(blocks)} 集，缓存命中 {hit}）"
-        log.append(f"合并台词稿完成，总用时 {time.time() - started if False else time.time() - total_started:.1f}s")
+        log.append(f"合并台词稿完成，总用时 {time.time() - total_started:.1f}s")
 
     stats = srt_stats(read_text(target))
     summary = {
@@ -704,15 +705,22 @@ def stage_assets(state: dict, out: Path, params: dict) -> tuple[dict, list[str],
         raise RuntimeError("先跑第 1 步「转录字幕」")
     subtitles = read_text(source)
 
-    import hashlib  # noqa: PLC0415
     import threading  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    source_hash = hashlib.sha256(subtitles.encode("utf-8", "replace")).hexdigest()[:16]
+    source_hash = evidence.digest(["complete-chunks-v2", subtitles, state.get("name"), state.get("genre"), state.get("copyModel")])
     assets_path = out / "03-assets.json"
     facts_path = out / "03-facts.json"
 
-    # 缓存命中：字幕没变就直接复用（重跑秒开）
+    if not parse_srt(subtitles):
+        silent = {"characters": [], "beats": [], "relations": [], "drama": {}, "sourceHash": source_hash}
+        evidence.save(assets_path, silent)
+        evidence.save(facts_path, {})
+        note = out / "03-assets.md"
+        note.write_text("没有对白，剧情由下一步的全片画面分析提供。", encoding="utf-8")
+        return {"对白": 0}, [str(assets_path), str(note)], log
+
+    # Reuse only a graph built from the complete current input.
     if params.get("force") is not True and assets_path.is_file():
         try:
             cached = json.loads(assets_path.read_text(encoding="utf-8"))
@@ -772,7 +780,7 @@ def stage_assets(state: dict, out: Path, params: dict) -> tuple[dict, list[str],
                     subtitles,
                     pictures=[str(params.get("pictures") or [])] if params.get("pictures") else None,
                     llm=lambda p, system="", temperature=0.2: llm_json(
-                        p, system=system, temperature=temperature, timeout=300),
+                        p, system=system, temperature=temperature, timeout=300, model=state.get("copyModel") or ""),
                     drama=state.get("name") or "",
                     genre_hint=state.get("genre") or "",
                     on_log=lambda message: (log.append(message), bump("story", 60, message)),
@@ -783,7 +791,7 @@ def stage_assets(state: dict, out: Path, params: dict) -> tuple[dict, list[str],
             return data
         except Exception as error:  # noqa: BLE001
             log.append(f"拆场失败：{type(error).__name__}: {error}")
-            return None
+            raise RuntimeError("剧情拆场未完整完成，请重跑资产确认") from error
 
     live(6, "并行抽取：人物/事件事实卡 + 拆场（两路同时跑）")
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -795,23 +803,6 @@ def stage_assets(state: dict, out: Path, params: dict) -> tuple[dict, list[str],
     if facts is None:
         facts = {}
 
-    # 拆场失败 → 用事实卡兜底（时间码由台词反查字幕）
-    if story is None:
-        if not facts and facts_path.is_file():
-            try:
-                facts = json.loads(facts_path.read_text(encoding="utf-8"))
-                log.append("复用磁盘上已存在的 03-facts.json 做兜底")
-            except Exception:  # noqa: BLE001
-                facts = {}
-        if not facts:
-            raise RuntimeError("拆场与事实卡都失败，无法继续；检查模型可用性后重试")
-        import story_graph  # noqa: PLC0415
-
-        story = story_graph.from_facts(facts, subtitles, drama=state.get("name") or "")
-        story["sourceHash"] = source_hash
-        assets_path.write_text(json.dumps(story, ensure_ascii=False, indent=2), encoding="utf-8")
-        bump("story", 100, f"用事实卡兜底成功：{len(story.get('beats') or [])} 拍")
-        log.append("⚠ 拆场失败，已用事实卡兜底（时间码由台词反查）")
     live(85, "生成人读版资产清单")
     drama = story.get("drama") or {}
     genre = drama.get("genre") or {}
@@ -925,42 +916,31 @@ def stage_shots(state: dict, out: Path, params: dict) -> tuple[dict, list[str], 
     if not materials:
         video = state.get("video") or ""
         materials = [video] if video else []
-    materials = [item for item in materials if Path(item).is_file()]
     if not materials:
         raise RuntimeError("缺少源视频")
 
-    offsets = {item.get("name"): float(item.get("offset") or 0.0) for item in (state.get("episodeOffsets") or [])}
     log: list[str] = []
     all_shots: list[dict] = []
     used_all: list[float] = []
     started = time.time()
     total_seconds = 0.0
+    episodes = list(evidence.source_episodes(materials))
     for index, material in enumerate(materials, start=1):
         name = Path(material).name
         live(5 + 85 * (index - 1) / max(1, len(materials)),
              f"第 {index}/{len(materials)} 集：检测切点（scene>{threshold}）")
-        offset = offsets.get(name, total_seconds)
+        offset = total_seconds
         try:
             shots, used, lines = detect_scenes(material, threshold)
         except Exception as error:  # noqa: BLE001
-            log.append(f"  第 {index} 集检测失败：{type(error).__name__}: {error}")
-            continue
+            raise RuntimeError(f"第 {index} 集检测失败：{material}") from error
         info = probe(material)
         duration = float(info.get("duration") or 0)
         total_seconds = max(total_seconds, offset + duration)
         used_all.append(used)
-        ep_match = re.match(r"^(\d+)\.[A-Za-z0-9]+$", name)
-        ep_num = int(ep_match.group(1)) if ep_match else index
-        for shot in shots:
-            all_shots.append({
-                "index": 0,
-                "episode": ep_num,
-                "source": name,
-                "start": round(offset + shot["start"], 3),
-                "end": round(offset + shot["end"], 3),
-                "duration": shot["duration"],
-                "localStart": shot["start"],
-            })
+        if not duration or not shots:
+            raise ValueError(f"未能完整切分第 {index} 集：{material}")
+        all_shots.extend(evidence.scene_windows(shots, duration, material, episodes[index-1], offset))
         log.append(f"  第 {index} 集：{len(shots)} 镜（阈值 {used}，本集 {duration:.1f}s）")
 
     if not all_shots:
@@ -972,7 +952,7 @@ def stage_shots(state: dict, out: Path, params: dict) -> tuple[dict, list[str], 
 
     target = out / "02-shots.json"
     target.write_text(json.dumps({
-        "materials": materials, "threshold": used_all[0] if used_all else threshold,
+        "materials": materials, "sources": evidence.sources(materials), "threshold": used_all[0] if used_all else threshold,
         "totalSeconds": round(total_seconds, 3), "shots": all_shots,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     durations = [shot["duration"] for shot in all_shots]
@@ -989,208 +969,61 @@ def stage_shots(state: dict, out: Path, params: dict) -> tuple[dict, list[str], 
     return summary, [str(target)], log
 
 
-def stage_timeline(state: dict, out: Path, params: dict) -> tuple[dict, list[str], list[str]]:
-    video = state.get("video") or ""
-    shots_path = out / "02-shots.json"
-    if not shots_path.is_file():
-        raise RuntimeError("先跑第 3 步「判断视觉片段」")
-    shots = json.loads(shots_path.read_text(encoding="utf-8")).get("shots") or []
-    if not shots:
-        raise RuntimeError("镜头表为空")
+def vision_json(content, model):
+    payload = {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0.1}
+    request = urllib.request.Request(f"{GATEWAY}/chat/completions", data=json.dumps(payload).encode(),
+                                     headers={"content-type": "application/json", "authorization": f"Bearer {GATEWAY_KEY}"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        raw = json.load(response)["choices"][0]["message"]["content"].strip()
+    return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw))
 
-    use_vlm = params.get("vlm")
-    if use_vlm is None:
-        use_vlm = bool(state.get("vlm", True))
-    max_shots = int(params.get("maxShots") or 24)
-    picked = shots if len(shots) <= max_shots else [
-        shots[round(i * (len(shots) - 1) / (max_shots - 1))] for i in range(max_shots)
-    ]
-    frames_dir = out / "frames"
-    frames = []
-    for position, shot in enumerate(picked, start=1):
-        live(5 + 60 * (position - 1) / max(1, len(picked)), f"抽帧 {position}/{len(picked)}")
-        mid = (shot["start"] + shot["end"]) / 2
-        target = frames_dir / f"shot_{shot['index']:03d}.jpg"
-        if grab_frame(video, mid, target):
-            frames.append(target)
-            shot["frame"] = str(target)
-    log = [f"抽帧 {len(frames)}/{len(picked)} 张 → frames/"]
 
-    captions: list[str] = []
-    if use_vlm and frames:
-        try:
-            import base64  # noqa: PLC0415
+def vision_model(state):
+    return os.environ.get("DSH_AI_VIDEO_VISION_MODEL") or state.get("visionModel") or "deepseek-account/deepseek-flash"
 
-            started = time.time()
-            batch = int(params.get("vlmBatch") or 6)
-            batch_total = max(1, (len(frames) + batch - 1) // batch)
-            for cursor in range(0, len(frames), batch):
-                live(70 + 25 * (cursor // batch) / batch_total,
-                     f"视觉描述 第 {cursor // batch + 1}/{batch_total} 批")
-                chunk = frames[cursor:cursor + batch]
-                content = [{"type": "text",
-                            "text": (f"这是同一段视频按时间顺序拍的 {len(chunk)} 张关键帧。逐张用一句话描述画面里发生了什么"
-                                     f"（谁在做什么、什么环境），不要评价。严格输出 {len(chunk)} 行，"
-                                     f"每行以「第N张：」开头，行数必须等于图片数。")}]
-                for frame in chunk:
-                    encoded = base64.b64encode(frame.read_bytes()).decode()
-                    content.append({"type": "image_url",
-                                    "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
-                payload = {
-                    "model": os.environ.get("DSH_AI_VIDEO_VISION_MODEL") or "deepseek-account/deepseek-flash",
-                    "messages": [{"role": "user", "content": content}],
-                    "temperature": 0.2,
-                }
-                request = urllib.request.Request(
-                    f"{GATEWAY}/chat/completions",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"content-type": "application/json",
-                             "authorization": f"Bearer {GATEWAY_KEY}"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(request, timeout=300) as response:
-                    data = json.loads(response.read().decode("utf-8", "replace"))
-                text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                lines = [line.strip() for line in text.splitlines() if line.strip()]
-                if len(lines) == len(chunk):
-                    captions.extend(lines)
-                elif len(chunk) == 1:
-                    captions.append(lines[0] if lines else "")
-                else:
-                    captions.append(text.strip())
-                    captions.extend([""] * (len(chunk) - 1))
-            log.append(f"视觉描述完成，用时 {time.time() - started:.1f}s（{sum(1 for c in captions if c)} 段）")
-        except Exception as error:  # noqa: BLE001
-            log.append(f"视觉描述失败，降级为纯镜头表：{type(error).__name__}: {error}")
 
-    for index, shot in enumerate(picked):
-        if index < len(captions) and captions[index]:
-            shot["picture"] = re.sub(r"^第?\s*\d+\s*张?\s*[：:]\s*", "", captions[index]).strip()[:120]
-
+def stage_timeline(state: dict, out: Path, params: dict):
+    shot_file = out / "02-shots.json"
+    shot_data = evidence.read(shot_file) or {}
+    shots = shot_data.get("shots") or []
+    paths = state.get("materials") or [state["video"]]
+    if not shots or shot_data.get("sources") != evidence.sources(paths):
+        stage_shots(state, out, params)
+        shots = evidence.read(shot_file)["shots"]
+    use_vision = params.get("vlm", state.get("vlm", True))
+    transcript = out / "01-transcript.srt"
+    cues = parse_srt(read_text(transcript)) if transcript.is_file() else []
+    scenes = evidence.observe(shots, cues, out, use_vision, vision_model(state), grab_frame, vision_json, live)
     target = out / "04-timeline.json"
-    target.write_text(json.dumps({"video": video, "shots": picked, "vlm": use_vlm},
-                                 ensure_ascii=False, indent=2), encoding="utf-8")
-    summary = {
-        "覆盖镜头": f"{len(picked)}/{len(shots)}",
-        "抽帧": len(frames),
-        "画面描述": sum(1 for shot in picked if shot.get("picture")),
-        "时间轴总长": f"{round(sum(s['duration'] for s in shots), 2)}s",
-        "示例": "；".join(f"{s['start']:.1f}s {s.get('picture', '（无描述）')[:24]}" for s in picked[:3]),
-    }
-    return summary, [str(target), str(frames_dir)], log
+    paths = state.get("materials") or [state["video"]]
+    evidence.save(target, {"shots": scenes, "sources": evidence.sources(paths), "vlm": use_vision})
+    return {"覆盖镜头": len(scenes), "画面描述": sum(bool(s["picture"]) for s in scenes)}, [str(target)], []
 
 
-def stage_plot(state: dict, out: Path, params: dict) -> tuple[dict, list[str], list[str]]:
-    source = out / "02-corrected.srt"
-    if not source.is_file():
-        source = out / "01-transcript.srt"
-    if not source.is_file():
-        raise RuntimeError("先跑第 1 步「转录字幕」")
-    subtitles = read_text(source)
-    log: list[str] = []
-
-    live(5, "抽取人物/事件事实卡…")
-    facts = None
-    use_facts = params.get("useFacts")
-    if use_facts is None:
-        use_facts = bool(state.get("useFacts", True))
-    if use_facts:
-        try:
-            import story_facts  # noqa: PLC0415
-
-            facts = story_facts.extract(
-                subtitles,
-                drama=state.get("name") or "",
-                genre=state.get("genre") or "",
-                llm=llm_json,
-                on_log=log.append,
-            )
-            (out / "05-facts.json").write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception as error:  # noqa: BLE001
-            log.append(f"人物/事件抽取失败（继续剧情分析）：{type(error).__name__}: {error}")
-
-    live(65, "写剧情分析（人物/冲突/分集事件链）…")
-    started = time.time()
-    plot = llm_chat(
-        "下面是短剧/影视的字幕全文，请写一份**可用于写解说文案**的剧情分析：\n"
-        "1) 人物与关系（谁是谁、谁想干什么）2) 核心冲突与阻碍 3) 分集事件链（按顺序）\n"
-        "4) 关键转折与名场面（引原台词）5) 还没揭晓的悬念。\n"
-        "只用字幕支持的事实，不要编造；输出 markdown，不超过 1200 字。\n\n"
-        f"<subtitles>\n{subtitles[:24000]}\n</subtitles>",
-        system="你是短剧剧本统筹，只依据字幕说话。",
-        temperature=0.3,
-        timeout=300,
-    )
-    log.append(f"剧情分析完成，用时 {time.time() - started:.1f}s")
-
-    if facts:
-        try:
-            import story_facts  # noqa: PLC0415
-
-            plot = plot + "\n\n---\n" + story_facts.render_facts_block(facts, limit_chars=6000)
-        except Exception:  # noqa: BLE001
-            pass
-
-    # ② 拆场：把字幕变成可挂靠的 beats（时间码吸附到真实字幕边界）+ 类型 8 维打分
-    story = None
-    existing = out / "03-assets.json"
-    if existing.is_file():
-        try:
-            story = json.loads(existing.read_text(encoding="utf-8"))
-            log.append(f"复用第 3 步资产确认的 {len(story.get('beats') or [])} 拍")
-        except Exception:  # noqa: BLE001
-            story = None
-    try:
-        import story_graph  # noqa: PLC0415
-
-        if story is None:
-            story = story_graph.extract(
-                subtitles,
-                pictures=[str(shot.get("picture")) for shot in (params.get("pictures") or [])][:8],
-                llm=llm_json,
-                drama=state.get("name") or "",
-                genre_hint=state.get("genre") or "",
-                on_log=log.append,
-            )
-        live(55, f"拆场完成：{len(story.get('beats') or [])} 拍")
-        (out / "05b-story.json").write_text(
-            json.dumps(story, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as error:  # noqa: BLE001
-        log.append(f"拆场失败（继续出剧情分析）：{type(error).__name__}: {error}")
+def stage_plot(state: dict, out: Path, params: dict):
+    timeline = evidence.read(out / "04-timeline.json") or {}
+    paths = state.get("materials") or [state["video"]]
+    signature = evidence.sources(paths)
+    if timeline.get("sources") != signature:
+        stage_shots(state, out, params)
+        stage_timeline(state, out, params)
+        timeline = evidence.read(out / "04-timeline.json")
+    plot = evidence.synopsis(timeline["shots"], llm_chat, state.get("copyModel") or "")
     target = out / "05-plot.md"
     target.write_text(plot, encoding="utf-8")
-
-    summary = {}
-    if facts:
-        summary.update({
-            "人物数": len(facts.get("characters") or []),
-            "分集数": len(facts.get("episodes") or []),
-            "事件拍数": sum(len(e.get("beats") or []) for e in facts.get("beats") or []),
-            "一致性告警": len(facts.get("warnings") or []),
-            "人物": "、".join(str(c.get("name")) for c in (facts.get("characters") or [])[:8]),
-        })
-    summary.update({"字数": len(plot), "行数": len(plot.splitlines())})
-    if story:
-        genre = (story.get("drama") or {}).get("genre") or {}
-        summary.update({
-            "分场 beats": len(story.get("beats") or []),
-            "关系组": len(story.get("relations") or []),
-            "强拍(≥4)": (story.get("coverage") or {}).get("strong"),
-            "钩子拍": (story.get("coverage") or {}).get("hook"),
-            "类型判定": f"{genre.get('primary')}（副 {genre.get('secondary')}）",
-            "片头/停点": f"@{(story.get('drama') or {}).get('hook_beat')} → @{(story.get('drama') or {}).get('cliff_beat')}",
-        })
-    arts = [str(target)]
-    if story:
-        arts.append(str(out / "05b-story.json"))
-    return summary, arts, log
+    evidence.save(out / "story_context.json", {"plot": plot, "scenes": timeline["shots"], "sources": signature,
+                                               "vision": timeline["vlm"]})
+    return {"覆盖镜头": len(timeline["shots"]), "字数": len(plot)}, [str(target), str(out / "story_context.json")], []
 
 
 def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], list[str]]:
     plot_path = out / "05-plot.md"
     if not plot_path.is_file():
         raise RuntimeError("先跑第 5 步「理解视频剧情」")
+    context = evidence.read(out / "story_context.json")
+    if not context or context.get("sources") != evidence.sources(state.get("materials") or [state["video"]]):
+        stage_plot(state, out, params)
+        context = evidence.read(out / "story_context.json")
     plot = read_text(plot_path)
     source = out / "02-corrected.srt"
     if not source.is_file():
@@ -1201,7 +1034,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
     # ── 解说字数自动确认：按 skill v3 反推 ────────────────────────────────────
     # 成片秒数（按集数查 skill 的体量表）→ 旁白 N = T × (1 − 原片占比) → 字数 = N × 4.5
     # 原片占比由 project 配置给，夹在 skill 的 5%–10%；占比越低，同样时长需要的解说法越多。
-    copy_model = str(params.get("copyModel") or state.get("copyModel") or "").strip()
+    copy_model = str(params.get("copyModel") or state.get("copyModel") or os.environ.get("DSH_AI_VIDEO_TEXT_MODEL") or "deepseek-account/deepseek-flash").strip()
     if copy_model:
         log.append(f"脚本生成模型：{copy_model}")
     else:
@@ -1217,7 +1050,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
             from skill_duanju import skill_v3 as _skill  # noqa: PLC0415
 
             mats = state.get("materials") or []
-            src_seconds = sum(float(m.get("duration") or 0) for m in mats if isinstance(m, dict))
+            src_seconds = max((s["end"] for s in context["scenes"]), default=0)
             raw_ratio = state.get("originalRatio")
             ratio = _skill.clamp_ratio(raw_ratio if raw_ratio not in (None, "") else _skill.RATIO_DEFAULT)
 
@@ -1254,6 +1087,9 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
             word_count = 500
             log.append(f"字数自动失败，回落 500 字：{type(error).__name__}: {error}")
 
+    if params.get("wordCountAuto") or not (params.get("wordCount") or state.get("wordCount")):
+        word_count = min(word_count, max(1, round(context["scenes"][-1]["end"] * 4.5)))
+
     facts_block = ""
     if (out / "05-facts.json").is_file():
         try:
@@ -1289,7 +1125,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
     story_path = out / "03-assets.json"
     if not story_path.is_file():
         story_path = out / "05b-story.json"
-    story = json.loads(story_path.read_text(encoding="utf-8")) if story_path.is_file() else None
+    story = json.loads(story_path.read_text(encoding="utf-8")) if story_path.is_file() else {}
     story_block = ""
     background_block = ""
     if story:
@@ -1298,6 +1134,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
         story_block = story_graph.render_beat_block(story, limit=28)
         background_block = story_graph.render_background_block(story)
 
+    story_block = evidence.WRITING_RULE + "\n【全片剧情与结局，写稿的事实依据】\n" + plot + "\n" + story_block
     variants = []
     artifacts: list[str] = []
     started = time.time()
@@ -1365,9 +1202,16 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
             tries = outcome["tries"]
         except Exception as error:  # noqa: BLE001
             log.append(f"  第 {index} 版走规格引擎失败，回退直出：{type(error).__name__}: {error}")
-            body = llm_chat(prompt, system="你是成熟的短剧解说文案作者。", temperature=0.95, model=copy_model, timeout=300).strip()
+            body = llm_chat(prompt + "\n" + evidence.WRITING_RULE, system="你是成熟的短剧解说文案作者。", temperature=0.95, model=copy_model, timeout=300).strip()
             story_summary = ""
             check, tries = {"ok": False, "issues": [{"rule": "回退", "detail": str(error)}], "stats": {}}, 1
+        original = narration_sentences(body)
+        revised = evidence.revise_generated(original, context, out, copy_model, llm_json, label, word_count)
+        if original != revised:
+            body = "\n".join(revised)
+            import script_spec
+            check = script_spec.check_script(body, target_chars=word_count, subtitles=subtitles, style=label)
+            log.append("已按原片证据修订生成稿")
         # 可见文案清掉 @bXX；「每句挂哪一拍」单独存进 JSON 的 beatSeq
         beat_seq = re.findall(r"@(b\d+)", body)
         clean_body = strip_beat_tags(body)
@@ -1379,6 +1223,7 @@ def stage_copy(state: dict, out: Path, params: dict) -> tuple[dict, list[str], l
         artifacts.append(str(variant_file))
         variants.append({
             "key": key,
+            "model": copy_model,
             "style": label or "插件默认",
             "summary": story_summary,
             "chars": len(re.sub(r"\s+", "", body)),
@@ -1560,6 +1405,11 @@ def action_stage(spec: dict) -> dict:
     record = state["stages"][key]
     if record["status"] == "running":
         raise RuntimeError("这一步正在跑")
+    dependent = [state["stages"][item] for item in STAGE_KEYS[STAGE_KEYS.index(key)+1:]]
+    if any(item["status"] == "running" for item in dependent):
+        raise RuntimeError("后续步骤正在运行，请等完成后重试")
+    for item in dependent:
+        item.update(status="pending", verdict="pending", summary=None, artifacts=[], progress=0)
     _LIVE["runId"], _LIVE["stage"] = run_id, key
     import threading as _threading  # noqa: PLC0415
 
@@ -1626,7 +1476,7 @@ def action_verdict(spec: dict) -> dict:
 def action_reset(spec: dict) -> dict:
     run_id, key = spec.get("runId") or "", (spec.get("stage") or "").strip()
     state = load_state(run_id)
-    keys = [key] if key in STAGE_BY_KEY else STAGE_KEYS
+    keys = STAGE_KEYS[STAGE_KEYS.index(key):] if key in STAGE_BY_KEY else STAGE_KEYS
     for item in keys:
         state["stages"][item] = {"key": item, "status": "pending", "verdict": "pending", "note": "",
                                  "summary": None, "artifacts": [], "log": [], "seconds": None,
@@ -1649,56 +1499,29 @@ def action_apply(spec: dict) -> dict:
     want = str(spec.get("style") or "").strip()
     chosen = next((item for item in variants if item.get("style") == want), variants[0])
     body = strip_beat_tags(chosen.get("text") or "")
-    sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])\s*", body) if s.strip()]
-    lines = []
-    for s in sentences:
-        clean = strip_beat_tags(s).strip()
-        if not re.search(r"[\u4e00-\u9fa5A-Za-z0-9]", clean):
-            continue
-        lines.append(clean if clean[-1] in "。！？!?" else clean + "。")
-    title = (sentences[0][:28] + "…") if sentences else (state.get("name") or "")
+    lines = narration_sentences(body)
+    cmap = action_copy_map({"runId": run_id, "style": chosen.get("style") or ""})
+    evidence.require_matches(cmap["rows"])
+    title = (lines[0][:28] + "…") if lines else state.get("name") or ""
     title = strip_beat_tags(title) or (state.get("name") or "")
 
     payload = {"title": title, "lines": lines, "style": chosen.get("style"),
                "runId": run_id, "createdAt": datetime.now().isoformat(timespec="seconds")}
-    target = out / "script_review.json"
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-
-    # 项目目录里也放一份：render-from-review 读的是 <project>/output/script_review.json
-    applied_to = ""
-    project_dir = str(spec.get("projectDir") or "")
-    if project_dir:
-        output_dir = Path(project_dir) / "output"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "script_review.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
-        )
-        applied_to = str(output_dir / "script_review.json")
-
-    # 同一份文案的「文案 ↔ 画面」对应表也一起落盘：渲染端按它剪，成片才和预览一致。
-    # 放在这里而不是宿主，是因为 Python 后端每次请求都是新进程，改完立即生效。
-    pinned_path = ""
-    try:
-        cmap = action_copy_map({"runId": run_id, "style": chosen.get("style") or ""})
-        rows = [{key: row.get(key) for key in
-                 ("no", "path", "t", "text", "episode", "beat", "frameFrom", "epName")}
-                for row in (cmap.get("rows") or [])]
-        if rows:
-            pinned = {"runId": run_id, "style": cmap.get("style") or "", "rows": rows,
-                      "filmSeconds": cmap.get("seconds"), "ratio": cmap.get("ratio")}
-            targets = [out / "pinned_shots.json"]
-            if project_dir:
-                targets.append(Path(project_dir) / "output" / "pinned_shots.json")
-            for target in targets:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(pinned, ensure_ascii=False, indent=1), encoding="utf-8")
-            pinned_path = str(targets[-1])
-    except Exception as error:  # noqa: BLE001
-        pinned_path = f"failed: {type(error).__name__}: {error}"
+    project_dir = spec.get("projectDir")
+    destinations = [out] + ([Path(project_dir) / "output"] if project_dir else [])
+    story = evidence.read(out / "story_context.json")
+    pinned = {"runId": run_id, "style": chosen.get("style"), "rows": cmap["rows"], "storyKey": evidence.digest(story)}
+    for dest in destinations:
+        if dest != out:
+            evidence.save(dest / "story_context.json", story)
+        evidence.save(dest / "pinned_shots.json", pinned)
+        evidence.save(dest / "script_review.json", payload)
+    applied_to = str(destinations[-1] / "script_review.json")
+    pinned_path = str(destinations[-1] / "pinned_shots.json")
 
     return {"ok": True, "runId": run_id, "style": chosen.get("style"),
             "lines": len(lines), "chars": len(re.sub(r"\s+", "", body)),
-            "scriptReview": applied_to or str(target), "title": title, "text": body,
+            "scriptReview": applied_to, "title": title, "text": body,
             "pinned": pinned_path}
 
 
@@ -1723,12 +1546,14 @@ def action_plan(spec: dict) -> dict:
     import bgm_map  # noqa: PLC0415
     import timeline  # noqa: PLC0415
 
-    lines = timeline.split_lines(body)
-    beat_seq = chosen.get("beatSeq") or []
-    if beat_seq:
-        for index, line in enumerate(lines):
-            if index < len(beat_seq):
-                line["beat"] = beat_seq[index]
+    mapped = action_copy_map(spec)["rows"]
+    evidence.require_matches(mapped)
+    lines = [{"text": row["text"], "beat": row["sceneId"], "evidence": row} for row in mapped]
+    scene_beats = {row["sceneId"]: {"id": row["sceneId"], "episode": row["episode"],
+                   "start": _srt_stamp(row["t"]), "end": _srt_stamp(row["end"]),
+                   "seconds": row["end"] - row["t"], "what": row["cueText"]} for row in mapped}
+    plan_story = {"beats": list(scene_beats.values()), "drama": {
+        "hook_beat": mapped[0]["sceneId"], "cliff_beat": mapped[-1]["sceneId"]}}
     # skill v3：原片只占 5%–10%，配置超了按 skill 夹住（与文案字数的口径保持一致）
     try:
         from skill_duanju import skill_v3 as _skill  # noqa: PLC0415
@@ -1737,9 +1562,9 @@ def action_plan(spec: dict) -> dict:
                                    or _skill.RATIO_DEFAULT * 100)
     except Exception:  # noqa: BLE001
         ratio = float(spec.get("originalRatio") or state.get("originalRatio") or 8) / 100.0
-    plan = timeline.build_edl(lines, story, target_ratio=ratio,
-                              rate=float(spec.get("rate") or 4.06))
-    checks = timeline.check_edl(plan, story)
+    plan = timeline.build_edl(lines, plan_story, target_ratio=ratio,
+                              rate=float(spec.get("rate") or 4.06), matched=True)
+    checks = timeline.check_edl(plan, plan_story)
     csv_text = timeline.to_csv(plan)
 
     (out / "06-edl.csv").write_text(csv_text, encoding="utf-8-sig")
@@ -1779,27 +1604,18 @@ def build_episode_index(state: dict, materials: list[str]) -> dict:
     **按文件名里的数字匹配**，不看素材数组下标：素材通常是字典序排的
     （1.mp4、10.mp4、11.mp4…），按下标取会把第 10 集当成第 2 集。
     """
-    offsets: dict[str, tuple[float, float]] = {}
-    for item in state.get("episodeOffsets") or []:
-        name = str(item.get("name") or "").strip().lower()
-        if name:
-            offsets[name] = (float(item.get("offset") or 0.0), float(item.get("duration") or 0.0))
-
-    index: dict[int, dict] = {}
-    extras: list[dict] = []
-    for position, raw in enumerate(materials, start=1):
-        path = str(raw)
+    records = state.get("episodeOffsets") or []
+    by_path = {r["path"]: r for r in records if r.get("path")}
+    extras, index = [], {}
+    for pos, (path, number) in enumerate(zip(materials, evidence.source_episodes(materials))):
         name = Path(path).name
-        offset, duration = offsets.get(name.lower(), (0.0, 0.0))
-        entry = {"path": path, "offset": offset, "duration": duration, "name": name, "position": position}
-        # 只认「1.mp4 / 02.mkv」这种纯数字文件名 = 剧集；
-        # 「人生没有兜底_原声混剪_v1.mp4」这类混剪不是剧集，抽帧会抽到混剪上。
-        if re.match(r"^(\d+)\.[A-Za-z0-9]+$", name):
-            number = int(re.match(r"^(\d+)\.", name).group(1))
-            entry["episode"] = number
-            index.setdefault(number, entry)
-        else:
+        record = by_path.get(path) or (records[pos] if pos < len(records) and records[pos].get("name") == name else {})
+        entry = {"name": name, "path": path, "position": pos+1, "episode": number,
+                 "offset": float(record.get("offset") or 0), "duration": float(record.get("duration") or 0)}
+        if "原声混剪" in name:
             extras.append(entry)
+        else:
+            index[number] = entry
     index["#extras"] = extras
     return index
 
@@ -2455,7 +2271,7 @@ def _segment_llm_hits(rows: list, cues_story: list, out: Path, run_id: str, targ
     if len(spans) > count:
         spans = spans[: count - 1] + [(spans[count - 1][0], n)]
     texts = ["".join(str(row.get("text") or "") for row in rows[a:b]) for a, b in spans]
-    fingerprint = "v2|%s|%d|%d" % (run_id, len(texts), sum(len(text) for text in texts))
+    fingerprint = evidence.digest([run_id, os.environ.get("DSH_AI_VIDEO_TEXT_MODEL"), texts, cues_story, ordered_beats, ep_index and list(ep_index.values()), raw_cues])
 
     cache_path = out / "group_align.json"
     try:
@@ -2500,11 +2316,7 @@ def _load_group_overrides(out: Path, incoming) -> dict:
                     "episode": int(value.get("episode") or 0),
                     "start": round(float(value.get("start") or 0.0), 2),
                 }
-        try:
-            path.write_text(json.dumps({str(k): v for k, v in data.items()}, ensure_ascii=False, indent=1),
-                            encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        evidence.save(path, {str(k): v for k, v in data.items()})
     return data
 
 
@@ -2548,9 +2360,7 @@ def llm_align_sentences(sentences: list, cues_story: list, out: Path, run_id: st
         return []
     if os.environ.get("DSH_AI_VIDEO_SEG_ALIGN") == "0":
         return []
-    fingerprint = "sent_v1|%s|%d|%d|%d" % (
-        run_id, len(sentences), sum(len(s) for s in sentences), len(cues_story)
-    )
+    fingerprint = evidence.digest([run_id, model, sentences, cues_story, ordered_beats, ep_index and list(ep_index.values()), raw_cues])
     cache_path = out / "sentence_align.json"
     try:
         if cache_path.is_file():
@@ -2730,16 +2540,8 @@ def _finalize_groups(rows: list, groups: list, ep_index: dict) -> list:
 
 
 def action_copy_map(spec: dict) -> dict:
-    """第 6 步文案 → 逐句画面（「文案 ↔ 画面」确认清单）。
-
-    三步：
-      1. 文案按句切好（带 @bXX 的原文切，保证 beat 绑定不丢）；
-      2. 每句在**剧情顺序**的字幕里定位（比例定位 + 局部字面择优）；
-      3. 按剧情顺序（集号, 集内秒）做单调校正，同拍多句 1.2 秒错开。
-    只读，不写任何文件。
-    """
+    """按最终稿逐句检索全片，返回证据和可手动修改的源片时间段。"""
     run_id = spec.get("runId") or ""
-    load_state(run_id)
     out = run_dir(run_id)
     manifest = out / "06-copy.json"
     if not manifest.is_file():
@@ -2750,178 +2552,51 @@ def action_copy_map(spec: dict) -> dict:
     want = str(spec.get("style") or "").strip()
     chosen = next((item for item in variants if item.get("style") == want), variants[0])
 
-    body_raw = str(chosen.get("text") or "")
-    import timeline  # noqa: PLC0415
-    lines = timeline.split_lines(body_raw)
-    beat_seq = chosen.get("beatSeq") or []
-    for index, line in enumerate(lines):
-        if index < len(beat_seq) and beat_seq[index]:
-            line["beat"] = beat_seq[index]
-
-    story_path = out / "03-assets.json"
-    if not story_path.is_file():
-        story_path = out / "05b-story.json"
-    story = json.loads(story_path.read_text(encoding="utf-8")) if story_path.is_file() else {"beats": []}
-    beats = {str(beat.get("id") or ""): beat for beat in (story.get("beats") or [])}
-
+    lines = narration_sentences(chosen.get("text") or "")
     state = load_state(run_id)
-    materials = [str(item) for item in (state.get("materials") or []) if item]
-    if not materials and state.get("video"):
-        materials = [str(state["video"])]
-    ep_index = build_episode_index(state, materials)
-    spans = build_episode_spans(ep_index)
-    cues = load_transcript_cues(out)
-    rate = float(state.get("rate") or 4.06)
-    drama = (story or {}).get("drama") or {}
+    story = evidence.read(out / "story_context.json")
+    if not story or story.get("sources") != evidence.sources(state.get("materials") or [state["video"]]):
+        stage_plot(state, out, {})
+        story = evidence.read(out / "story_context.json")
+    model = spec.get("copyModel") or chosen.get("model") or state.get("copyModel") or os.environ.get("DSH_AI_VIDEO_TEXT_MODEL") or "deepseek-account/deepseek-flash"
+    status = (state.get("stages") or {}).get("copy", {}).get("status")
+    if status and status != "done":
+        raise ValueError("请先完成当前版本的解说稿")
+    rows = evidence.sentence_map(lines, story, out, model, llm_json)
+    # One editable group per sentence. Scope manual edits to this script and source version.
+    key = evidence.digest([lines, story, model])
+    overrides_dir = out / "scene-cache" / key
+    overrides_dir.mkdir(parents=True, exist_ok=True)
+    incoming = spec.get("overrides")
+    for no, change in (incoming or {}).items():
+        if not isinstance(change, dict) or not str(no).isdigit() or not 1 <= int(no) <= len(lines):
+            raise ValueError("无效的手选句号或镜头")
+        if not any(s["episode"] == int(change.get("episode") or 0)
+                   and s["localStart"] <= float(change.get("start") or 0) < s["localEnd"] for s in story["scenes"]):
+            raise ValueError("手选时间超出了源片范围")
+    overrides = _load_group_overrides(overrides_dir, incoming)
+    groups = []
+    for row in rows:
+        fix = overrides.get(row["no"])
+        if fix:
+            scene = next((s for s in story["scenes"] if s["episode"] == fix["episode"]
+                          and s["localStart"] <= fix["start"] < s["localEnd"]), None)
+            if scene is None:
+                raise ValueError("手选时间超出了源片范围")
+            row.update(path=scene["path"], episode=scene["episode"], epName=scene["source"], t=fix["start"],
+                       end=scene["localEnd"], frameFrom="manual", sceneId=scene["id"], cueText="")
+        groups.append({**row, "start": row["t"], "duration": row["end"]-row["t"], "lines": 1,
+                       "fixed": bool(fix), "matchSource": row["frameFrom"]})
+    return {"ok": True, "runId": run_id, "style": chosen.get("style"), "rows": rows, "groups": groups,
+            "styles": [v.get("style") for v in variants], "lines": len(lines), "chars": sum(map(len, lines)),
+            "seconds": sum(r["seconds"] for r in rows), "episodes": len(story["sources"]),
+            "missingFrame": sum(not r["path"] for r in rows)}
 
-    # 素材里可能混着「原声混剪」：它们的字幕落在剧集时长之外，必须先剔掉
-    drama_end = max((offset + duration for _n, offset, duration, _e in spans), default=0.0)
-    cue_source = cues
-    if drama_end > 0:
-        filtered = [cue for cue in cues if float(cue[0]) < drama_end]
-        if len(filtered) >= 20:
-            cue_source = filtered
 
-    # 关键：合并字幕的时间轴是按文件名拼的（1,10,11,…,2,20,21,3…），
-    # 必须换成剧情顺序（按集号），否则"时间单调"等于强迫画面乱跳。
-    story_cues = build_story_cues(cue_source, spans)
-
-    sentences = [strip_beat_tags(line.get("text") or "") for line in lines]
-    nonempty = [item for item in sentences if item]
-    hits = match_sentences_to_cues(nonempty, story_cues)
-    hit_iter = iter(hits)
-
-    ordered = sorted(beats.values(), key=lambda beat: _beat_order_key(beat, ep_index, cues))
-    assigned = assign_beats(lines, ordered)
-
-    copy_model = str(spec.get("copyModel") or state.get("copyModel") or "").strip()
-    llm_sent_hits = llm_align_sentences(
-        nonempty, story_cues, out, run_id,
-        ordered_beats=ordered, ep_index=ep_index, raw_cues=cues, model=copy_model,
-    )
-    llm_sent_iter = iter(llm_sent_hits) if llm_sent_hits else None
-
-    overrides = _load_group_overrides(out, spec.get("overrides"))
-    rows, missing = [], 0
-    prev_beat_id = None
-    repeat = 0
-    last_ep, last_local = 0, -1.0
-
-    for number, line in enumerate(lines, start=1):
-        text = strip_beat_tags(line.get("text") or "")
-        if not text:
-            continue
-        beat = (assigned[number - 1] if number - 1 < len(assigned) else None) \
-            or beats.get(str(line.get("beat") or "")) or {}
-        hit = next(hit_iter, None)
-        llm_cue_idx = next(llm_sent_iter, None) if llm_sent_iter is not None else None
-        cue_text = ""
-
-        if isinstance(llm_cue_idx, int) and 0 <= llm_cue_idx < len(story_cues):
-            ep_of_cue, local_of_cue, cue_label = story_cues[llm_cue_idx]
-            entry = pick_episode_entry(ep_index, int(ep_of_cue)) or {}
-            if entry.get("path"):
-                path = str(entry.get("path") or "")
-                local = max(0.0, float(local_of_cue) - 0.3)
-                real_episode = int(ep_of_cue)
-                origin = "llm"
-                cue_text = str(cue_label or "")
-            else:
-                path, local, origin, real_episode = resolve_beat_frame(
-                    beat, int(beat.get("episode") or 0), ep_index, cues)
-        elif hit:
-            ep_of_cue, local_of_cue, cue_label, cue_kind = hit
-            entry = pick_episode_entry(ep_index, int(ep_of_cue)) or {}
-            if entry.get("path"):
-                path = str(entry.get("path") or "")
-                local = float(local_of_cue)
-                real_episode = int(ep_of_cue)
-                origin = "cue" if cue_kind == "cue" else "near"
-                cue_text = str(cue_label or "") if cue_kind == "cue" else ""
-            else:
-                path, local, origin, real_episode = resolve_beat_frame(
-                    beat, int(beat.get("episode") or 0), ep_index, cues)
-        else:
-            path, local, origin, real_episode = resolve_beat_frame(
-                beat, int(beat.get("episode") or 0), ep_index, cues)
-
-        # 同一拍挂了几句 → 1.2 秒错开，避免整段共用一个画面
-        beat_id = str(beat.get("id") or "")
-        if beat_id and beat_id == prev_beat_id:
-            repeat += 1
-        else:
-            repeat = 0
-            prev_beat_id = beat_id
-        if repeat:
-            local = float(local) + min(repeat * 1.2, 8.0)
-
-        # 剧情顺序单调：只按（集号, 集内秒）比较，绝不按全局秒
-        entry_now = pick_episode_entry(ep_index, int(real_episode or 0)) or {}
-        limit_now = max(0.0, float(entry_now.get("duration") or 0.0) - 0.3)
-        if limit_now:
-            local = min(float(local), limit_now)
-        if (int(real_episode), float(local)) < (last_ep, last_local):
-            if limit_now and last_local + 0.4 <= limit_now:
-                real_episode, local = last_ep, round(last_local + 0.4, 2)
-                entry_use = pick_episode_entry(ep_index, int(real_episode)) or {}
-                path = str(entry_use.get("path") or path)
-            else:
-                next_ep = last_ep + 1
-                entry_next = pick_episode_entry(ep_index, next_ep) or {}
-                while not entry_next.get("path") and next_ep < last_ep + 40:
-                    next_ep += 1
-                    entry_next = pick_episode_entry(ep_index, next_ep) or {}
-                if entry_next.get("path"):
-                    real_episode, local = next_ep, 0.4
-                    path = str(entry_next.get("path") or path)
-                    origin = "near"
-                    cue_text = ""
-        last_ep, last_local = int(real_episode), round(float(local), 2)
-
-        if not path:
-            missing += 1
-        rows.append({
-            "no": number,
-            "text": text,
-            "chars": len(re.sub(r"\s+", "", text)),
-            "seconds": round(len(re.sub(r"\s+", "", text)) / rate, 2),
-            "beat": str(beat.get("id") or line.get("beat") or ""),
-            "beatWanted": str(line.get("beat") or ""),
-            "beatTitle": str(beat.get("title") or beat.get("what") or ""),
-            "kind": str(beat.get("type") or beat.get("kind") or ""),
-            "importance": int(beat.get("importance") or 0),
-            "episode": int(real_episode or 0),
-            "episodeWanted": int(beat.get("episode") or 0),
-            "epName": Path(path).name if path else "",
-            "cueText": cue_text,
-            "t": round(float(local), 2),
-            "path": path,
-            "frameFrom": origin,       # cue=字幕命中 / near=按剧情位置补 / line,beat=拍级兜底
-            "isHook": str(beat.get("id") or "") == str(drama.get("hook_beat") or ""),
-            "isCliff": str(beat.get("id") or "") == str(drama.get("cliff_beat") or ""),
-        })
-
-    return {
-        "ok": True,
-        "runId": run_id,
-        "style": chosen.get("style") or "",
-        "styles": [item.get("style") for item in variants if item.get("style")],
-        "lines": len(rows),
-        "chars": sum(row["chars"] for row in rows),
-        "seconds": round(sum(row["seconds"] for row in rows), 1),
-        "episodes": len([key for key in ep_index if isinstance(key, int)]),
-        "missingFrame": missing,
-        "rows": rows,
-        # 逐句只是定位依据；真正剪辑按「段」走：几句连贯解说 → 一段连贯原片
-        "groups": _finalize_groups(rows, _apply_group_overrides(group_rows(
-            rows, story_cues, target_groups=int(spec.get("groups") or 10),
-            ep_index_holder=ep_index,
-            llm_hits=_segment_llm_hits(rows, story_cues, out, run_id,
-                                       int(spec.get("groups") or 10),
-                                       ordered_beats=ordered,
-                                       ep_index=ep_index,
-                                       raw_cues=cues)), overrides, ep_index), ep_index),
-    }
+def narration_sentences(body):
+    clean = re.sub(r'(?<=[a-zA-Z])\.(?=\s|$)', ".\n", strip_beat_tags(body))
+    return [piece.strip() for piece in re.findall(r'[^。！？!?\n]+(?:[。！？!?]+[”’」』"]*)?', clean)
+            if re.search(r"\w", piece, re.UNICODE)]
 
 
 def action_run_all(spec: dict) -> dict:
@@ -2953,7 +2628,7 @@ def action_run_all(spec: dict) -> dict:
                 break
 
     applied = None
-    if not failed and "copy" in done and spec.get("autoApply", True):
+    if not failed and "copy" in (done + skipped) and spec.get("autoApply", True):
         try:
             applied = action_apply({"runId": run_id, "style": spec.get("style") or "",
                                     "projectDir": spec.get("projectDir") or ""})
