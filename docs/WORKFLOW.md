@@ -93,6 +93,25 @@ python pipeline\review_flow.py list
  "reviewRoot": "C:\\Users\\<you>\\Documents\\DSH AI视频解说\\review"}
 ```
 
+## 前端与 `dist/` 的同步（重要）
+
+工作流面板的源码是 `web/src/main.jsx`，但 Host 实际读的是构建产物 `dist/app.js`。
+历史上出现过**直接手改 `dist/app.js` 而源码没跟上**的情况：构建产物里留着
+`/* patched: 自动出片已移除 */`、`/* patched: 导入素材后不再自动出脚本，改为手动 */`
+两条注释，即「导入并解说 → 自动出脚本 → 自动出片」这套工作流自动化只在源码里有、
+运行时被手改关掉了。仓库现已按源码重新构建，两者一致。
+
+改完前端必须走这一步，否则「工作流」在面板上就是旧行为：
+
+```powershell
+node scripts/build.mjs        # 重新生成 dist/app.js + index.html + styles.css + bgm-library.json
+node scripts/verify-dist.mjs  # 校验 dist 与源码一致；有漂移会打印差异行并以退出码 1 结束
+```
+
+`npm run verify:dist` 是同一件事。判断依据是 `esbuild` 的非压缩产物：除了内嵌的
+构建时间戳（`__UI_BUILD__`）之外，`dist/app.js` 必须与 `build(web/src/main.jsx)`
+逐行一致。
+
 ## 与「一键成片」流水线的关系
 
 仓库里有两条流水线，互不替代：

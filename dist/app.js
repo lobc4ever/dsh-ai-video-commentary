@@ -7399,7 +7399,7 @@
   var MASK_HINT_STYLE = { fontSize: 11.5, lineHeight: 1.6, color: "var(--muted)" };
   var BGM_MODES = [["none", "\u65E0"], ["builtin", "\u5185\u7F6E\u94FA\u5E95"], ["file", "\u672C\u5730\u6587\u4EF6"]];
   var BGM_PRESETS = [["tension", "\u7D27\u5F20"], ["warm", "\u6E29\u6696"], ["pulse", "\u5F8B\u52A8"]];
-  var UI_BUILD = false ? "dev" : "2026-11-26T16:12:55.165Z";
+  var UI_BUILD = false ? "dev" : "2026-12-02T15:19:27.540Z";
   var copyText = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -8677,7 +8677,7 @@
     (0, import_react.useEffect)(() => {
       flowsRef.current = flows;
     }, [flows]);
-    const [autoRun, setAutoRun] = (0, import_react.useState)(false);
+    const [autoRun, setAutoRun] = (0, import_react.useState)(() => localStorage.getItem("dsh-task-autorun") !== "0");
     const autoRunRef = (0, import_react.useRef)(autoRun);
     (0, import_react.useEffect)(() => {
       autoRunRef.current = autoRun;
@@ -8717,7 +8717,12 @@
                   bgm,
                   message: `\u811A\u672C\u597D\u4E86\uFF08${lines.length} \u53E5\uFF09\u2192 \u770B\u811A\u672C\uFF0C\u786E\u8BA4\u540E\u51FA\u89C6\u9891`
                 });
-/* patched: 自动出片已移除 */
+                if (autoRunRef.current && !flow.autoStarted) {
+                  setFlow(taskId, { autoStarted: true, step: "rendering", message: `\u81EA\u52A8\u51FA\u7247\uFF1ABGM\u300C${BGM_LABEL[bgm]}\u300D` });
+                  void renderProject(flow.projectId, bgm, task.cover || "").catch((error) => {
+                    setFlow(taskId, { step: "review", message: "\u81EA\u52A8\u51FA\u7247\u5931\u8D25\uFF1A" + error.message });
+                  });
+                }
               }
             } else if (phase === "failed") {
               const reason = String(state.error || state.message || "").trim().split("\n").pop();
@@ -8743,7 +8748,7 @@
                   });
                 }
               } else if (flow.step === "scripting") {
-                setFlow(taskId, { step: "", message: "\u9879\u76EE\u6CA1\u5728\u8DD1\uFF0C\u70B9\u300C\u5BFC\u5165\u7D20\u6750\u300D\u91CD\u6765" });
+                setFlow(taskId, { step: "", message: "\u9879\u76EE\u6CA1\u5728\u8DD1\uFF0C\u70B9\u300C\u5BFC\u5165\u5E76\u89E3\u8BF4\u300D\u91CD\u6765" });
               }
             }
           } catch {
@@ -8833,12 +8838,12 @@
         setStatus({ phase: "starting", progress: 1, message: `\u5DF2\u5BFC\u5165 ${scope}`, log: [], artifacts: [] });
         setTab("materials");
         setFlow(task.id, {
-          step: "imported",
+          step: "scripting",
           projectId: project2.id,
           materials: materials2.length,
-          message: `已导入 ${scope}。点「去脚本页」手动出脚本，确认后再开渲`
+          message: `\u5DF2\u5BFC\u5165 ${scope} \u5230\u7D20\u6750\u680F\uFF0C\u6B63\u5728\u51FA\u811A\u672C`
         });
-        /* patched: 导入素材后不再自动出脚本，改为手动 */
+        await api(`/projects/${project2.id}/run`, { method: "POST", body: JSON.stringify({ mode: "review" }) });
         await loadArtifacts(project2.id);
       } catch (error) {
         setFlow(task.id, { step: "", message: "\u5931\u8D25\uFF1A" + error.message });
@@ -9879,7 +9884,7 @@
         title: "\u5F3A\u5236\u91CD\u65B0\u4E0B\u8F7D\u754C\u9762\u6587\u4EF6\u5E76\u5237\u65B0\uFF08Ctrl+F5 \u4E0D\u751F\u6548\u65F6\u7528\u8FD9\u4E2A\uFF09"
       },
       "\u91CD\u8F7D\u754C\u9762"
-    ), /* @__PURE__ */ import_react.default.null, /* @__PURE__ */ import_react.default.createElement(
+    ), /* @__PURE__ */ import_react.default.createElement("label", { className: "thint", style: { display: "flex", gap: 4, alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement("input", { type: "checkbox", checked: autoRun, onChange: (event) => setAutoRun(event.target.checked) }), "\u81EA\u52A8\u51FA\u7247"), /* @__PURE__ */ import_react.default.createElement(
       "button",
       {
         type: "button",
@@ -9894,7 +9899,7 @@
         }
       },
       "\u6253\u5F00\u5DE8\u91CF\u661F\u56FE"
-    ))), /* @__PURE__ */ import_react.default.createElement("div", { className: "hint" }, "\u6D41\u7A0B\uFF1A\u661F\u56FE\u63A5\u5355 \u2192 \u590D\u5236\u4EFB\u52A1\u9875\u5185\u5BB9\uFF08\u6807\u9898 + \u767E\u5EA6\u7F51\u76D8\u94FE\u63A5\uFF09\u2192 \u7C98\u8D34\u5230\u8FD9\u91CC \u2192\u300C\u4E0B\u8F7D\u5230\u539F\u7247\u300D\u2192 \u7B49\u4E0B\u8F7D\u5B8C \u2192 \u300C\u5BFC\u5165\u7D20\u6750\u300D\uFF08\u9ED8\u8BA4 200\u2013300 \u79D2\uFF09\uFF0C\u5BFC\u5165\u540E\u5230\u300C\u811A\u672C\u300D\u9875\u624B\u52A8\u51FA\u811A\u672C\u3002\u539F\u7247\u76EE\u5F55\uFF1A", taskSource || "~/Desktop/\u77ED\u5267\u89E3\u8BF4/\u539F\u7247"), /* @__PURE__ */ import_react.default.createElement(
+    ))), /* @__PURE__ */ import_react.default.createElement("div", { className: "hint" }, "\u6D41\u7A0B\uFF1A\u661F\u56FE\u63A5\u5355 \u2192 \u590D\u5236\u4EFB\u52A1\u9875\u5185\u5BB9\uFF08\u6807\u9898 + \u767E\u5EA6\u7F51\u76D8\u94FE\u63A5\uFF09\u2192 \u7C98\u8D34\u5230\u8FD9\u91CC \u2192\u300C\u4E0B\u8F7D\u5230\u539F\u7247\u300D\u2192 \u7B49\u4E0B\u8F7D\u5B8C \u2192 \u300C\u5BFC\u5165\u5E76\u89E3\u8BF4\u300D\uFF08\u9ED8\u8BA4 200\u2013300 \u79D2\uFF0C\u81EA\u52A8\u8D70\u811A\u672C\u9884\u89C8\uFF09\u3002\u539F\u7247\u76EE\u5F55\uFF1A", taskSource || "~/Desktop/\u77ED\u5267\u89E3\u8BF4/\u539F\u7247"), /* @__PURE__ */ import_react.default.createElement(
       "textarea",
       {
         className: "ta",
@@ -9917,7 +9922,7 @@
     ), (() => {
       const flow = flows[task.id] || {};
       if (!flow.projectId) {
-        return /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn primary", disabled: running || flow.step === "importing", onClick: () => startFlow(task) }, flow.step === "importing" ? "\u5BFC\u5165\u4E2D\u2026" : "\u5BFC\u5165\u7D20\u6750");
+        return /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn primary", disabled: running || flow.step === "importing", onClick: () => startFlow(task) }, flow.step === "importing" ? "\u5BFC\u5165\u4E2D\u2026" : "\u5BFC\u5165\u5E76\u89E3\u8BF4");
       }
       if (flow.step === "scripting") {
         return /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn", disabled: true }, "\u51FA\u811A\u672C\u4E2D\u2026");
@@ -9939,15 +9944,6 @@
           await loadArtifacts(flow.projectId);
           setTab("materials");
         } }, "\u770B\u6210\u7247"));
-      }
-      if (flow.step === "imported") {
-        return /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn primary", onClick: async () => {
-          await openProject(flow.projectId);
-          setTab("script");
-        } }, "去脚本页"), /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn ghost", onClick: async () => {
-          await openProject(flow.projectId);
-          setTab("materials");
-        } }, "看素材"));
       }
       return /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn primary", onClick: () => startFlow(task) }, "\u7EE7\u7EED");
     })(), flows[task.id]?.projectId ? /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "fbtn ghost", disabled: running, onClick: () => startFlow(task) }, "\u6309\u9009\u96C6\u91CD\u5EFA"), /* @__PURE__ */ import_react.default.createElement(

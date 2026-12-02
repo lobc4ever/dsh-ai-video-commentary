@@ -24,7 +24,8 @@
     "build": "node scripts/build.mjs",
     "fetch:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
     "fetch:whisper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-whisper-model.ps1",
-    "check": "node --check dsh/index.js && node --check lib/client.js"
+    "check": "node --check dsh/index.js && node --check lib/client.js",
+    "verify:dist": "node scripts/verify-dist.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

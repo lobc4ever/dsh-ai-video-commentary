@@ -56,6 +56,9 @@ DSH 工作台插件：**AI 智能视频解说**。本地管线（faster-whisper 
 - 数据：`<DSH_AI_VIDEO_ROOT>/review/<runId>/`，`apply` 后返回 `next: render-from-review`，
   文案与「每句 → 哪一帧」写回项目，交给 `runner.py` 渲染成片。
 - 依赖与跑通步骤见 [`docs/WORKFLOW.md`](docs/WORKFLOW.md)；Python 依赖在 [`requirements.txt`](requirements.txt)。
+- **改完前端必须重建构建产物**：`node scripts/build.mjs`，再用 `node scripts/verify-dist.mjs`
+  （= `npm run verify:dist`）确认 `dist/app.js` 与 `web/src/main.jsx` 一致。面板由 Host 实时读
+  `dist/`，只改源码不重建，运行时就是旧行为（历史上「自动出片」就被手改关在 dist 里过）。
 
 ## 结构
 
