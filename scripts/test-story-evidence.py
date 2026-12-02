@@ -134,6 +134,20 @@ class StoryTests(unittest.TestCase):
         selected = evidence.unique_grounded_rows(lines, [shot] * 4 + [dict(shot, sceneId="e2s9")])
         self.assertEqual([line for line, _ in selected], [lines[i] for i in [0, 1, 3, 4]])
 
+    def test_listener_gets_only_narration_before_comparison_with_the_plot(self):
+        scene = evidence.scene_windows([], 4, "a.mp4", 1, 0)[0]
+        scene.update(picture="一封信", dialogue="岛上族人委托送信")
+        story = {"plot": "岛上族人委托送信 e1s1", "scenes": [scene]}
+        ask = Mock(side_effect=[{"retelling": "她要送信", "unclear": ["听不出谁委托"]},
+                                {"issues": ["漏了族人的委托"]}])
+        problems = evidence.story_arc_issues(["她要送信。"], story, "", ask, [{"sceneId": scene["id"]}])
+        blind, critic = [call.args[0] for call in ask.call_args_list]
+        self.assertIn("她要送信", blind)
+        self.assertNotIn("族人", blind)
+        self.assertIn("岛上族人", critic)
+        self.assertIn("听不出谁委托", critic)
+        self.assertEqual(problems, ["漏了族人的委托"])
+
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
         def analyze(prompt, **kwargs):

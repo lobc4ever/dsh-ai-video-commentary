@@ -452,6 +452,18 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
         shots = [{"line": i, "text": text, "shot": compact(scenes[row["sceneId"]]),
                   "reference": row.get("referenceQuote", "")}
                  for i, (text, row) in enumerate(zip(lines, matched_rows), 1) if row.get("sceneId") in scenes]
+        if shots:
+            listener = ask("你只听过以下旁白，不知道片名，也没有看过原片。请用自己的话复述："
+                           "谁最初想做什么，什么改变了谁的决定，真实目的涉及哪几方，最终做了什么选择、去了哪里。"
+                           "明确区分听清楚的事实与没交代的身份、关系和方向。禁止用常识补故事。"
+                           '只返回 {"retelling":"听众能理解的内容","unclear":["听不出的重要信息"]}。\n口播：'
+                           + json.dumps(lines, ensure_ascii=False), model=model)
+            if not isinstance(listener.get("retelling"), str) or not isinstance(listener.get("unclear"), list):
+                raise ValueError("听众复述未返回有效结果")
+            prompts[0] += ("\n不知道原片的听众实际复述：" + json.dumps(listener, ensure_ascii=False)
+                           + "\n将复述与全剧对照。若听众只听出一个例子，遗漏了整项任务的委托者、执行者和接收方，"
+                             "或一直无法识别有明确身份的主角，指出句号与有依据的最小修正。"
+                             "支线省略、原作留白不算缺失。不能把只出现在梗概中的事实算作口播已讲。")
         instruction = ("逐句复核即将渲染的镜头。若句子讲了两个先后发生的动作，该镜头却只呈现后一个，"
                        "就指出原句号和应拆开的两个动作。不要把‘从上一镜头切来’当作本镜头的动作。"
                        "转述可由同期对白或字卡支持。reference 为已验证的前后文，只用于解释身份、关系及来去方向。只列实质错配，"
@@ -542,7 +554,7 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
 
 def finalize_story(lines, story, out, model, ask):
     """Check the actual renderable lines. Evidence repairs can erase an ending."""
-    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v2", model, story, lines]) + ".json") if out is not None else None
+    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v3", model, story, lines]) + ".json") if out is not None else None
     cached = read(checkpoint) if checkpoint is not None else None
     if cached and isinstance(cached.get("lines"), list) and cached["lines"]:
         lines = cached["lines"]
