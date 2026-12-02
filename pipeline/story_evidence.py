@@ -433,6 +433,21 @@ def resolve_references(requests, story, model, ask):
     return matches
 
 
+def speech_attributions(lines, rows, scenes):
+    """A reverse shot carrying the same subtitle does not establish a second speaker."""
+    positions = {s["id"]: i for i, s in enumerate(scenes)}
+    claims = []
+    for number, (line, row) in enumerate(zip(lines, rows), 1):
+        if not re.search(r"复述|重述|重复(?:了|着)?(?:这句|他的话|她的话)|称.{0,12}?(?:为|作)", line):
+            continue
+        i = positions.get(row.get("sceneId"))
+        if i is not None:
+            claims.append({"line": number, "text": line, "previous": lines[number-2] if number > 1 else "",
+                           "selected": row["sceneId"], "context": [compact(s) for s in scenes[max(0, i-1):i+2]
+                           if s["episode"] == scenes[i]["episode"]]})
+    return claims
+
+
 def story_arc_issues(lines, story, model, ask, matched_rows=None):
     prompt = ("独立审读整部剧的口播稿。只检查实质性缺失和矛盾：初次观看的人能否明白人物是谁、"
               "想得到什么、哪个事件改变决定、真正目的、结局的选择与后果。"
@@ -447,6 +462,7 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
               + "\n全剧梗概：" + story["plot"] + "\n梗概引用的原片记录：" + json.dumps(plot_sources(story), ensure_ascii=False)
               + "\n待审正文：" + json.dumps(lines, ensure_ascii=False))
     prompts = [prompt]
+    attribution_prompt = None
     if matched_rows:
         scenes = {s["id"]: s for s in story.get("scenes", [])}
         shots = [{"line": i, "text": text, "shot": compact(scenes[row["sceneId"]]),
@@ -474,6 +490,14 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
             prompts[0] += "\n" + instruction + json.dumps(groups[0], ensure_ascii=False)
         else:
             prompts.extend(instruction + json.dumps(g, ensure_ascii=False) for g in groups)
+        claims = speech_attributions(lines, matched_rows, story.get("scenes", []))
+        if claims:
+            attribution_prompt = ("只核实所声称的言语行为。把故事设定或审读者的概括写成某角色给出的称呼，"
+                           "须指出问题并改为原片中的称呼。声称另一人复述时须有第二次独立发言的证据；"
+                           "同一条第一人称对白跨正反打、字幕延续、听者近景或内心疑问均不能证明复述。"
+                           "如上句已交代同一条原话，请直接删去无依据的复述句。"
+                           '逐项检查相邻原片记录，只返回 {"issues":["句号和必要修正"]}。\n'
+                           + json.dumps(claims, ensure_ascii=False))
 
     def audit(prompt):
         issues = ask(prompt, model=model).get("issues")
@@ -481,6 +505,10 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
             raise ValueError("全剧文案审读未返回有效问题清单")
         return issues
 
+    if attribution_prompt:
+        issues = audit(attribution_prompt)
+        if issues:
+            return issues
     if len(prompts) == 1:
         return audit(prompts[0])
     with ThreadPoolExecutor(max_workers=min(3, len(prompts))) as pool:
@@ -591,7 +619,7 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
 
 def finalize_story(lines, story, out, model, ask):
     """Check the actual renderable lines. Evidence repairs can erase an ending."""
-    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v4", model, story, lines]) + ".json") if out is not None else None
+    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v5", model, story, lines]) + ".json") if out is not None else None
     cached = read(checkpoint) if checkpoint is not None else None
     if cached and isinstance(cached.get("lines"), list) and cached["lines"]:
         lines = cached["lines"]

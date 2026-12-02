@@ -155,6 +155,17 @@ class StoryTests(unittest.TestCase):
                                             {"drop": 2, "keep": 1}, {"drop": 4, "keep": 4}]})
         self.assertEqual(evidence.prune_repeated_claims(rows, None, "", ask), [rows[0], rows[1], rows[3]])
 
+    def test_repeated_speech_is_checked_against_adjacent_shots_in_the_same_episode(self):
+        scenes = []
+        for ep, n in [(1, 1), (2, 1), (2, 2)]:
+            shot = evidence.scene_windows([], 4, f"{ep}.mp4", ep, 0)[0]
+            shot.update(id=f"e{ep}s{n}", picture="说话人" if n == 1 else "听者的反应", dialogue="我想回家")
+            scenes.append(shot)
+        rows = [{"sceneId": s["id"]} for s in scenes[1:]]
+        claims = evidence.speech_attributions(["她说想回家。", "他复述了她的话。"], rows, scenes)
+        self.assertEqual([s["id"] for s in claims[0]["context"]], ["e2s1", "e2s2"])
+        self.assertEqual(claims[0]["previous"], "她说想回家。")
+
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
         def analyze(prompt, **kwargs):
