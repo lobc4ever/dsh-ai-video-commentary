@@ -466,6 +466,7 @@ def story_arc_issues(lines, story, model, ask, matched_rows=None):
                              "支线省略、原作留白不算缺失。不能把只出现在梗概中的事实算作口播已讲。")
         instruction = ("逐句复核即将渲染的镜头。若句子讲了两个先后发生的动作，该镜头却只呈现后一个，"
                        "就指出原句号和应拆开的两个动作。不要把‘从上一镜头切来’当作本镜头的动作。"
+                       "读信和转述时要区分读者与原话作者，不能把信中人物的立场说成读信者自己的。"
                        "转述可由同期对白或字卡支持。reference 为已验证的前后文，只用于解释身份、关系及来去方向。只列实质错配，"
                        '返回 {"issues":["原句号及问题"]}。\n实际镜头：')
         groups = list(batches(shots, 14000))
@@ -543,6 +544,42 @@ def unique_grounded_rows(lines, rows):
     return result
 
 
+def prune_repeated_claims(grounded, out, model, ask):
+    groups = {}
+    for number, (line, row) in enumerate(grounded, 1):
+        scene = row.get("sceneId")
+        if scene:
+            groups.setdefault(scene, []).append({"n": number, "text": line})
+    recurring = {scene: group for scene, group in groups.items() if len(group) > 1}
+    if not recurring:
+        return grounded
+    key = out / "scene-cache" / ("repetitions-" + digest([model, recurring]) + ".json") if out is not None else None
+    answer = read(key) if key is not None else None
+    if answer is None:
+        answer = ask("同一镜头可含多个不同事实，也可能被重复解说。仅标出一个说法已经被同场另一句完整覆盖的行，"
+                     "例如刚转述了来意又照念同一原话。优先保留交代主体和关系更清楚的一句。"
+                     "问与答、不同人说相似的话、独有的情节或动机不能互相替代；不确定就保留。不得改写或补行。"
+                     '返回 {"duplicates":[{"drop":2,"keep":1}]}，没有就返回空数组。\n'
+                     + json.dumps(recurring, ensure_ascii=False), model=model)
+        if isinstance(answer.get("duplicates"), list) and key is not None:
+            save(key, answer)
+    pairs = answer.get("duplicates")
+    if not isinstance(pairs, list):
+        raise ValueError("重复口播核对未返回有效列表")
+    owners = {r["n"]: scene for scene, group in recurring.items() for r in group}
+    remove, retained = set(), set()
+    for pair in pairs:
+        if not isinstance(pair, dict):
+            continue
+        a, b = pair.get("drop"), pair.get("keep")
+        if type(a) is not int or type(b) is not int or a == b or a in retained or b in remove:
+            continue
+        if a in owners and owners[a] == owners.get(b):
+            remove.add(a)
+            retained.add(b)
+    return [v for n, v in enumerate(grounded, 1) if n not in remove]
+
+
 def revise_generated(lines, story, out, model, ask, style="", target=0):
     """Audit multi-episode AI narration as a story, then ground its individual lines."""
     multi = len({s["episode"] for s in story.get("scenes", [])}) > 1
@@ -554,7 +591,7 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
 
 def finalize_story(lines, story, out, model, ask):
     """Check the actual renderable lines. Evidence repairs can erase an ending."""
-    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v3", model, story, lines]) + ".json") if out is not None else None
+    checkpoint = out / "scene-cache" / ("arc-" + digest(["arc-v4", model, story, lines]) + ".json") if out is not None else None
     cached = read(checkpoint) if checkpoint is not None else None
     if cached and isinstance(cached.get("lines"), list) and cached["lines"]:
         lines = cached["lines"]
@@ -566,6 +603,7 @@ def finalize_story(lines, story, out, model, ask):
         grounded = unique_grounded_rows(lines, rows)
         if not grounded:
             require_matches(rows)
+        grounded = prune_repeated_claims(grounded, out, model, ask)
         supported = [line for line, _ in grounded]
         issues = story_arc_issues(supported, story, model, ask, [row for _, row in grounded])
         if not issues:

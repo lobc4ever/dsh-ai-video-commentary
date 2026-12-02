@@ -148,6 +148,13 @@ class StoryTests(unittest.TestCase):
         self.assertIn("听不出谁委托", critic)
         self.assertEqual(problems, ["漏了族人的委托"])
 
+    def test_paraphrase_pruning_preserves_a_witness_in_the_same_scene(self):
+        rows = [(text, {"sceneId": scene}) for scene, text in [
+            ("a", "她来交信。"), ("b", "对方收到信。"), ("a", "她说我是来送信的。"), ("a", "第三人叫住她。")]]
+        ask = Mock(return_value={"duplicates": [{"drop": 3, "keep": 1}, {"drop": 1, "keep": 3},
+                                            {"drop": 2, "keep": 1}, {"drop": 4, "keep": 4}]})
+        self.assertEqual(evidence.prune_repeated_claims(rows, None, "", ask), [rows[0], rows[1], rows[3]])
+
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
         def analyze(prompt, **kwargs):
