@@ -1,0 +1,42 @@
+{
+  "name": "dsh-ai-video-commentary",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI 智能视频解说 — DSH 工作台插件：素材转写 → AI 解说文案 → 配音/字幕/BGM → 自动匹配 → 成片（本地管线，LLM 走 DSH 本地网关）",
+  "type": "module",
+  "main": "dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dsh",
+    "lib",
+    "dist",
+    "pipeline",
+    "bin",
+    "assets",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "fetch:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "fetch:whisper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-whisper-model.ps1",
+    "check": "node --check dsh/index.js && node --check lib/client.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}
