@@ -23,7 +23,7 @@ DSH 工作台插件：**AI 智能视频解说**。本地管线（faster-whisper 
 
 ## 面板结构
 
-左栏 360px 设置区 + 右区 5 个标签页，与幻剪截图同构：
+左栏 360px 设置区 + 右区 6 个标签页（基本 / 配音 / 字幕 / 背景音乐 / 素材 / 工作流），与幻剪截图同构：
 
 | 区域 | 内容 |
 |---|---|
@@ -33,19 +33,45 @@ DSH 工作台插件：**AI 智能视频解说**。本地管线（faster-whisper 
 | 字幕 | 烧录/字体/字号/颜色/描边/位置/每行字数/双语 + canvas 实时预览 |
 | 背景音乐 | 三态来源/预设/本地文件/音量/淡入淡出/闪避/试听 |
 | 素材 | 目录扫描 + 添加文件、表格、汇总（30 个/180 分钟校验）、转写摘要、文案逐句 |
+| 工作流 | **六步流水线**（转录字幕 → 判断视觉片段 → 资产确认 → 分析时间线 → 理解剧情 → 生成解说文案）：逐段回看、单步重跑、人工判定、`确认文案 → 生成视频`；详见 [`docs/WORKFLOW.md`](docs/WORKFLOW.md) |
+
+## 工作流 · 六步流水线
+
+面板「工作流」标签对的是 `pipeline/review_flow.py` 那条**可人工审校**的流水线，
+与「一键成片」的 `pipeline/runner.py` 是两条独立的链路：
+
+| # | key | 阶段 | 产物 |
+|---|---|---|---|
+| 1 | `asr` | 转录字幕（faster-whisper 本地 CPU int8） | `01-transcript.srt` |
+| 2 | `shots` | 判断视觉片段 | `02-shots.json` |
+| 3 | `assets` | 资产确认（人物 / 关系 / 类型） | `03-assets.json` |
+| 4 | `timeline` | 分析时间线（ffmpeg 抽帧 + 网关） | `04-timeline.json` |
+| 5 | `plot` | 理解视频剧情 | `05-plot.md` |
+| 6 | `copy` | 生成解说文案 | `06-copy.md` |
+
+- 后端动作：`start / stage / run-all / state / list / verdict / apply / plan / copy-map / reset`
+  （`python pipeline/review_flow.py <action> --json spec.json`）
+- Host 端点：`GET|POST /api/ai-video/review`、`GET /api/ai-video/review/<runId>`、
+  `POST /review/<runId>/{stage,run,verdict,apply,copy-map,reset,highlight}`、`GET /review-file`
+- 数据：`<DSH_AI_VIDEO_ROOT>/review/<runId>/`，`apply` 后返回 `next: render-from-review`，
+  文案与「每句 → 哪一帧」写回项目，交给 `runner.py` 渲染成片。
+- 依赖与跑通步骤见 [`docs/WORKFLOW.md`](docs/WORKFLOW.md)；Python 依赖在 [`requirements.txt`](requirements.txt)。
 
 ## 结构
 
 ```
 dsh-ai-video-commentary/
 ├─ package.json              # dsh.bundle.patch + dsh.client.platform=web
+├─ requirements.txt          # 工作流/成片两条链路的 Python 直接依赖
 ├─ cordis.patch.yml          # 工作台插件条目
 ├─ dsh/index.js              # Host 半：22 个 /api/ai-video/* 路由
 ├─ lib/client.js             # Client 半：desktopWorkbenches.register + iframe（businessWidth 0.68）
-├─ web/src/main.jsx          # 面板（左栏 + 5 标签）
+├─ web/src/main.jsx          # 面板（左栏 + 6 标签，含「工作流 · 六步流水线」）
 ├─ web/src/styles.css        # 深色主题令牌
 ├─ dist/                     # 构建产物（Host 实时读盘）
-├─ pipeline/runner.py        # 管线：probe→asr→script→tts→match→render→export
+├─ pipeline/runner.py        # 一键成片：probe→asr→script→tts→match→render→export
+├─ pipeline/review_flow.py   # 工作流六步：asr→shots→assets→timeline→plot→copy
+├─ pipeline/skill_duanju/    # 短剧解说写作技能（SKILL.md + references + examples + scripts）
 ├─ pipeline/selfcheck.py     # 66 项回归（含 5 个 fixture 与纯函数单元组）
 ├─ scripts/
 │  ├─ build.mjs              # esbuild 打包
@@ -57,6 +83,7 @@ dsh-ai-video-commentary/
 │  ├─ setup-python.ps1       # pip --target 装依赖
 │  └─ test-pipeline.ps1      # 不经过 DSH 的管线自检
 └─ docs/
+   ├─ WORKFLOW.md            # 工作流六步：动作/端点/环境变量/跑通与排障
    ├─ 复刻规格.md
    └─ 复刻验收清单.md
 ```

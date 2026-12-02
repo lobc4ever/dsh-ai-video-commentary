@@ -1,0 +1,13 @@
+# AI 智能视频解说 —— 工作流（pipeline/）运行时依赖
+#
+# 安装（二选一）：
+#   pip install -r requirements.txt
+#   powershell -ExecutionPolicy Bypass -File scripts/setup-python.ps1   # 装到 .pipeline-deps
+#
+# Host 半不建 venv：它把 .pipeline-deps 直接放进 PYTHONPATH（见 dsh/index.js 的 pipelineEnv）。
+# 只保留直接依赖；ctranslate2 / onnxruntime / huggingface_hub / tokenizers 等由 faster-whisper 带入。
+
+numpy>=1.24
+av>=12                  # PyAV：runner.py 配音/时间线阶段抽帧与重封装（bin/ 里的 ffmpeg 负责成片）
+faster-whisper>=1.0     # 本地 ASR，CPU int8；六步流水线第 1 步
+edge-tts>=7.0           # 配音，12 音色；一键成片的 tts 阶段
