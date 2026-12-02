@@ -7399,7 +7399,7 @@
   var MASK_HINT_STYLE = { fontSize: 11.5, lineHeight: 1.6, color: "var(--muted)" };
   var BGM_MODES = [["none", "\u65E0"], ["builtin", "\u5185\u7F6E\u94FA\u5E95"], ["file", "\u672C\u5730\u6587\u4EF6"]];
   var BGM_PRESETS = [["tension", "\u7D27\u5F20"], ["warm", "\u6E29\u6696"], ["pulse", "\u5F8B\u52A8"]];
-  var UI_BUILD = false ? "dev" : "2026-12-02T15:19:27.540Z";
+  var UI_BUILD = false ? "dev" : "2026-12-02T16:51:42.867Z";
   var copyText = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -9873,7 +9873,11 @@
         projectName: project?.name || "",
         materials,
         config,
-        onRender: (mode) => startRun(mode)
+        onRender: async (ownerId) => {
+          const result = await api(`/projects/${encodeURIComponent(ownerId)}/resume`, { method: "POST" });
+          if (ownerId === project?.id) setStatus(result.state);
+          notify("\u5DF2\u63D0\u4EA4\u6E32\u67D3");
+        }
       }
     )) : null, tab === "tasks" ? /* @__PURE__ */ import_react.default.createElement("div", { className: "pane-card" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "vs-title", style: { display: "flex", justifyContent: "space-between", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement("span", null, "\u661F\u56FE\u4EFB\u52A1"), /* @__PURE__ */ import_react.default.createElement("span", { style: { display: "flex", gap: 10, alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement("span", { className: "thint", title: UI_BUILD }, "\u754C\u9762\u7248 ", String(UI_BUILD).slice(5, 16).replace("T", " ")), /* @__PURE__ */ import_react.default.createElement(
       "button",
@@ -10198,10 +10202,16 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
     const [pickedId, setPickedId] = (0, import_react.useState)(projectId || "");
     const [projectMaterials, setProjectMaterials] = (0, import_react.useState)([]);
     const [projectConfig, setProjectConfig] = (0, import_react.useState)(null);
+    const selectedProject = (0, import_react.useRef)(pickedId);
+    selectedProject.current = pickedId;
+    const runRequest = (0, import_react.useRef)(0);
     const [rendered, setRendered] = (0, import_react.useState)("");
     const [asrOk, setAsrOk] = (0, import_react.useState)(null);
     const [edlRows, setEdlRows] = (0, import_react.useState)([]);
-    const [appliedOk, setAppliedOk] = (0, import_react.useState)(false);
+    const [appliedRun, setAppliedRun] = (0, import_react.useState)("");
+    const appliedOk = Boolean(data && appliedRun === data.runId && (!data.projectId || data.projectId === pickedId));
+    const selectedRun = (0, import_react.useRef)("");
+    selectedRun.current = data?.runId || "";
     const [edlPreview, setEdlPreview] = (0, import_react.useState)(null);
     const edlVideoRef = (0, import_react.useRef)(null);
     const [edlOpen, setEdlOpen] = (0, import_react.useState)(false);
@@ -10222,19 +10232,29 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
       }
     };
     const openRun = async (runId) => {
+      if (selectedProject.current !== pickedId) return;
+      const request = ++runRequest.current;
       try {
         const payload = await api2(`/review/${encodeURIComponent(runId)}`);
+        if (request !== runRequest.current || pickedId !== selectedProject.current) return;
+        const owner = payload.state.projectId || pickedId;
+        if (owner !== pickedId) return;
+        if (runId !== selectedRun.current) {
+          setCopyMapOpen(false);
+          setCopyMap(null);
+          setVariants([]);
+        }
         setData(payload.state);
         try {
-          const owner = payload.state?.projectId || "";
           if (owner) localStorage.setItem("aiv.review.run." + owner, runId);
-          if (pickedId) localStorage.setItem("aiv.review.run." + pickedId, runId);
         } catch {
         }
         const copyStage = (payload.state.stages || []).find((item) => item.key === "copy");
         const manifest = (copyStage?.artifacts || []).find((file) => /06-copy\.json$/i.test(String(file)));
         if (manifest) {
-          fetch(`${API2}/review-file?runId=${encodeURIComponent(runId)}&path=${encodeURIComponent(manifest)}`).then((response) => response.json()).then((list) => setVariants(Array.isArray(list) ? list : [])).catch(() => {
+          fetch(`${API2}/review-file?runId=${encodeURIComponent(runId)}&path=${encodeURIComponent(manifest)}`).then((response) => response.json()).then((list) => {
+            if (request === runRequest.current) setVariants(Array.isArray(list) ? list : []);
+          }).catch(() => {
           });
         } else {
           setVariants([]);
@@ -10258,30 +10278,38 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
       void api2("/projects").then((payload) => setProjects(payload.projects || [])).catch(() => setProjects([]));
     }, []);
     (0, import_react.useEffect)(() => {
-      if (!pickedId) {
-        setProjectMaterials([]);
-        setProjectConfig(null);
-        return;
-      }
+      let alive = true;
+      setProjectMaterials([]);
+      setProjectConfig(null);
+      if (!pickedId) return;
       void api2(`/projects/${encodeURIComponent(pickedId)}`).then((payload) => {
+        if (!alive) return;
         const project = payload.project || {};
         setProjectMaterials(project.materials || []);
         setProjectConfig(project.config || null);
       }).catch(() => {
-        setProjectMaterials([]);
-        setProjectConfig(null);
       });
+      return () => {
+        alive = false;
+      };
     }, [pickedId]);
     (0, import_react.useEffect)(() => {
       let alive = true;
+      ++runRequest.current;
+      setData(null);
+      setCopyMapOpen(false);
+      setAppliedRun("");
+      setAutoRender(false);
+      setVariants([]);
+      setPipe(null);
       const restore = async () => {
         const rows = await refreshList();
         if (!alive || !Array.isArray(rows)) return;
         const storeKey = pickedId ? "aiv.review.run." + pickedId : "";
         const remembered = storeKey ? localStorage.getItem(storeKey) : "";
         const matched = rows.filter((run) => run.projectId === pickedId);
-        const target = remembered && rows.some((run) => run.runId === remembered) ? remembered : matched[0]?.runId || "";
-        if (!target || data?.runId === target) return;
+        const target = matched.find((run) => run.runId === remembered)?.runId || matched[0]?.runId;
+        if (!target) return;
         void openRun(target);
       };
       void restore();
@@ -10294,7 +10322,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
       let alive = true;
       const pull = async () => {
         try {
-          const status = await api2(`/projects/${encodeURIComponent(pickedId)}/status`);
+          const { state: status } = await api2(`/projects/${encodeURIComponent(pickedId)}/status`);
           if (!alive) return;
           const phase = String(status?.phase || "");
           if (PIPE_PHASES[phase] && !["done", "plan", "idle", "failed", "created", "canceled"].includes(phase)) {
@@ -10318,7 +10346,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
         alive = false;
         clearInterval(timer);
       };
-    }, [projectId]);
+    }, [pickedId]);
     (0, import_react.useEffect)(() => {
       const anyRunning = (data?.stages || []).some((item) => item.status === "running");
       if (!anyRunning) return void 0;
@@ -10346,15 +10374,19 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
       return Math.max(0, Math.floor((Date.now() - at) / 6e4));
     })();
     (0, import_react.useEffect)(() => {
-      if (!data || !autoRender || !onRender) return;
+      if (!data || !autoRender || !onRender || !pickedId || data.projectId && data.projectId !== pickedId) return;
       const stages = data.stages || [];
       const allDone = stages.length > 0 && stages.every((item) => item.status === "done");
       if (allDone && rendered !== data.runId) {
         setRendered(data.runId);
         setMsg("\u516D\u6B65\u5168\u90E8\u5B8C\u6210 \u2192 \u81EA\u52A8\u5F00\u59CB\u6E32\u67D3\u6210\u7247");
-        onRender("render-from-review");
+        api2(`/review/${encodeURIComponent(data.runId)}/apply`, {
+          method: "POST",
+          body: JSON.stringify({ projectId: pickedId, style: form.styles[0] || "" }),
+          timeoutMs: 5 * 60 * 1e3
+        }).then((applied) => onRender(applied.projectId)).catch((error) => setMsg(error.message));
       }
-    }, [data, autoRender, onRender, rendered]);
+    }, [data, pickedId, autoRender, onRender, rendered, form.styles]);
     (0, import_react.useEffect)(() => {
       if (!stage) return;
       setNote(stage.note || "");
@@ -10371,6 +10403,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
           method: "POST",
           body: JSON.stringify({
             force: false,
+            autoApply: !autoRender,
             style: form.styles[0] || "\u7B2C\u4E09\u4EBA\u79F0\u5267\u60C5",
             copyModel: form.copyModel || "ai-hive/gemini-4-argon",
             wordCountAuto: true
@@ -10437,6 +10470,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
           method: "POST",
           body: JSON.stringify({ style })
         });
+        if (pickedId !== selectedProject.current || data.runId !== selectedRun.current) return;
         setCopyMap(payload);
         setCopyMapOpen(true);
         setMsg(`\u6587\u6848 ${payload.lines} \u53E5 / ${payload.chars} \u5B57\uFF0C\u753B\u9762\u5DF2\u9010\u53E5\u5BF9\u597D\u2014\u2014\u786E\u8BA4\u540E\u70B9\u300C\u786E\u8BA4\u6587\u6848\uFF0C\u751F\u6210\u5B8C\u6574\u89C6\u9891\u300D`);
@@ -10504,7 +10538,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
         setMsg(String(error.message || error));
       }
     };
-    const effectiveMaterials = projectMaterials.length ? projectMaterials : materials || [];
+    const effectiveMaterials = pickedId === projectId && !projectConfig ? materials || [] : projectMaterials;
     const autoPlan = planForEpisodes(effectiveMaterials.length);
     const autoWordCount = autoPlan ? autoPlan.chars : Number(form.wordCount) || 500;
     const createRun = async () => {
@@ -10607,9 +10641,12 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
         className: "fbtn primary",
         disabled: !data || !appliedOk,
         title: appliedOk ? "\u6309\u786E\u8BA4\u8FC7\u7684\u6587\u6848 + \u5BF9\u5E94\u8868\u62FC\u6210\u7247" : "\u5148\u70B9\u5DE6\u8FB9\u300C\u2460 \u786E\u8BA4\u6587\u6848\u300D\uFF0C\u786E\u8BA4\u540E\u8FD9\u91CC\u624D\u4F1A\u4EAE",
-        onClick: () => {
-          setMsg("\u5F00\u59CB\u751F\u6210\u89C6\u9891\uFF08\u6309\u786E\u8BA4\u8FC7\u7684\u6587\u6848\u4E0E\u5BF9\u5E94\u8868\uFF09\u2026");
-          if (onRender) onRender("render-from-review");
+        onClick: async () => {
+          try {
+            await onRender(data.projectId || pickedId);
+          } catch (error) {
+            setMsg(error.message);
+          }
         }
       },
       appliedOk ? "\u2461 \u751F\u6210\u89C6\u9891" : "\u2461 \u751F\u6210\u89C6\u9891 \u23F3"
@@ -10641,7 +10678,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
       setVariants([]);
       setCopyMap(null);
       setCopyMapOpen(false);
-      setAppliedOk(false);
+      setAppliedRun("");
       try {
         if (pickedId) localStorage.removeItem("aiv.review.run." + pickedId);
       } catch {
@@ -10757,10 +10794,10 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
           try {
             const result = await api2(`/review/${encodeURIComponent(data.runId)}/apply`, {
               method: "POST",
-              body: JSON.stringify({ style: item.style })
+              body: JSON.stringify({ style: item.style, projectId: pickedId })
             });
             setMsg(`\u5DF2\u5199\u5165 script_review.json\uFF08${result.style}\uFF0C${result.lines} \u53E5\uFF09\u2014\u2014\u786E\u8BA4\u6587\u6848\u540E\u70B9\u53F3\u4E0A\u300C\u751F\u6210\u89C6\u9891\u300D`);
-            setAppliedOk(true);
+            setAppliedRun(data.runId);
           } catch (error) {
             setMsg(String(error.message || error));
           }
@@ -10871,7 +10908,7 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
         });
         setCopyMapOpen(false);
         setMsg(`\u5DF2\u9501\u5B9A ${applied.lines || "?"} \u53E5\u6587\u6848${applied.pinned ? " + \u753B\u9762\u5BF9\u5E94\u8868" : ""}\uFF0C\u5F00\u59CB\u751F\u6210\u2026`);
-        if (onRender) onRender("render-from-review");
+        await onRender(applied.projectId);
       } catch (error) {
         setMsg(`\u786E\u8BA4\u5931\u8D25\uFF1A${String(error.message || error)}`);
       }
@@ -11065,7 +11102,14 @@ ${publish.description} ${(publish.hashtags || []).join(" ")}`;
         type: "button",
         className: "fbtn ghost",
         style: { marginRight: 6, padding: "2px 8px", fontSize: 11 },
-        onClick: () => openRun(run.runId)
+        onClick: () => {
+          if (run.projectId && run.projectId !== pickedId) {
+            localStorage.setItem("aiv.review.run." + run.projectId, run.runId);
+            setPickedId(run.projectId);
+          } else {
+            void openRun(run.runId);
+          }
+        }
       },
       run.runId,
       "\uFF08",

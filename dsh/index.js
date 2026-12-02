@@ -15,9 +15,9 @@
 
 import { spawn } from 'node:child_process'
 import { createReadStream, createWriteStream, existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { diffScript, learnFromScriptEdits } from '../lib/script-review.js'
@@ -299,6 +299,12 @@ function slug(value, fallback = '') {
   return cleaned || fallback
 }
 
+function newProjectId(name) {
+  const suffix = randomUUID()
+  const prefix = Array.from(slug(name, 'project')).slice(0, 63 - suffix.length).join('')
+  return `${prefix}-${suffix}`
+}
+
 const projectDir = (id) => join(DATA_ROOT, slug(id))
 
 function containedPath(root, relative) {
@@ -390,7 +396,7 @@ function pipelineEnv() {
     ...process.env,
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8',
-    PYTHONPATH: [PIPELINE_DEPS, process.env.PYTHONPATH].filter(Boolean).join(sep),
+    PYTHONPATH: [PIPELINE_DEPS, process.env.PYTHONPATH].filter(Boolean).join(delimiter),
     DSH_AI_VIDEO_FFMPEG: FFMPEG,
     DSH_AI_VIDEO_FFPROBE: FFPROBE,
     DSH_AI_VIDEO_GATEWAY: GATEWAY_URL,
@@ -409,7 +415,33 @@ function loadProject(id) {
 async function saveProject(id, project) {
   const dir = projectDir(id)
   await mkdir(dir, { recursive: true })
-  await writeFile(join(dir, 'project.json'), JSON.stringify(project, null, 2), 'utf8')
+  const temp = join(dir, `project-${randomUUID()}.tmp`)
+  try {
+    await writeFile(temp, JSON.stringify(project, null, 2), 'utf8')
+    await rename(temp, join(dir, 'project.json'))
+  } finally {
+    await rm(temp, { force: true })
+  }
+}
+
+const projectWrites = new Map()
+function withProjectLock(id, operation) {
+  const key = projectDir(id)
+  const pending = (projectWrites.get(key) || Promise.resolve()).catch(() => {}).then(operation)
+  projectWrites.set(key, pending)
+  return pending.finally(() => {
+    if (projectWrites.get(key) === pending) projectWrites.delete(key)
+  })
+}
+
+function updateProject(id, edit) {
+  return withProjectLock(id, async () => {
+    const latest = await loadProject(id)
+    edit(latest)
+    latest.updatedAt = new Date().toISOString()
+    await saveProject(id, latest)
+    return latest
+  })
 }
 
 async function listProjects() {
@@ -602,6 +634,7 @@ async function reviewProjectSpec(body) {
     projectId,
     projectDir: projectDir(projectId),
     materials: (project.materials || []).map((item) => item.path).filter(Boolean),
+    languageCode: body.languageCode || config.videoLanguage || config.sourceLang || 'zh',
     name: body.name || project.name,
     genre: body.genre || config.genre || '',
     wordCount: Number(body.wordCount || config.narrationWords || config.wordCount || 500),
@@ -616,6 +649,7 @@ async function reviewProjectSpec(body) {
 }
 
 async function runReviewJson(action, spec, { timeoutMs = 180000 } = {}) {
+  await mkdir(DATA_ROOT, { recursive: true })
   const specFile = join(DATA_ROOT, `.review-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`)
   await writeFile(specFile, JSON.stringify(spec || {}), 'utf8')
   try {
@@ -734,9 +768,13 @@ async function serveReviewFile(req, res, url) {
   createReadStream(file).pipe(res)
 }
 
-function runPython(args, { timeoutMs = 60000, env = pipelineEnv() } = {}) {
+function runPython(args, { timeoutMs = 60000, env = pipelineEnv(), input } = {}) {
   return new Promise((resolvePromise) => {
-    const child = spawn(PYTHON, args, { stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: true })
+    const child = spawn(PYTHON, args, { stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], env, windowsHide: true })
+    if (child.stdin) {
+      child.stdin.on('error', () => {}) // A child that exits early reports its error via stderr/close.
+      child.stdin.end(JSON.stringify(input), 'utf8')
+    }
     let out = ''
     let err = ''
     let settled = false
@@ -1169,10 +1207,12 @@ function startJob(project, mode) {
     }
     state.stage = state.phase
     state.log.push(JSON.stringify({ phase: state.phase, progress: state.progress, message: state.message }))
-    project.lastPhase = state.phase
-    project.updatedAt = new Date().toISOString()
-    project.artifacts = state.artifacts
-    saveProject(id, project).catch(() => {})
+    if (jobs.get(id) === record) {
+      updateProject(id, (latest) => {
+        latest.lastPhase = state.phase
+        latest.artifacts = state.artifacts
+      }).catch((error) => ctxLogger.warn?.('保存任务状态失败', error.message))
+    }
     const waiters = record.closeWaiters.splice(0, record.closeWaiters.length)
     for (const waiter of waiters) {
       try {
@@ -1226,14 +1266,12 @@ async function createBatch(body) {
   const materials = Array.isArray(body.materials) ? body.materials : []
   const mode = body.mode === 'plan' ? 'plan' : 'full'
   const stamp = Date.now().toString(36)
-  const baseSlug = slug(baseName, 'project')
 
   const batchId = `batch-${stamp}-${randomUUID().slice(0, 8)}`
   const projects = []
   for (let index = 1; index <= count; index += 1) {
     const name = `${baseName}（${index}）`
-    let id = `${baseSlug}-${stamp}-${index}`
-    if (existsSync(projectDir(id))) id = `${id}-${randomUUID().slice(0, 4)}`
+    const id = newProjectId(name)
     const now = new Date().toISOString()
     const project = {
       id,
@@ -1319,7 +1357,7 @@ async function importTask(task, quietMs = 0, usedCovers = [], windowEnd = 0) {
     })
   }
   const now = new Date().toISOString()
-  const id = `${slug(task.title || '星图任务', 'task')}-${Date.now().toString(36)}`
+  const id = newProjectId(task.title || '星图任务')
   const project = {
     id,
     name: String(task.title || '星图任务').slice(0, 60),
@@ -1371,7 +1409,7 @@ async function autoImportTasks() {
   return touched
 }
 
-setInterval(() => { void autoImportTasks().catch(() => {}) }, 45000)
+setInterval(() => { void autoImportTasks().catch(() => {}) }, 45000).unref()
 
 // ── dispatcher ─────────────────────────────────────────────────────────────
 
@@ -1503,10 +1541,7 @@ async function handleApi(req, res) {
         '                        bgm_gain_db=float(req.get("bgmGainDb") if req.get("bgmGainDb") is not None else -26))',
         'print(json.dumps({"ok": True, **info, "plan": len(rows)}, ensure_ascii=False))'
       ].join('\n')
-      const specFile = join(DATA_ROOT, `.highlight-${Date.now()}.json`)
-      await writeFile(specFile, JSON.stringify({ runId, ...body }), 'utf8')
-      const result = await runPython(['-c', code, '<', specFile], { timeoutMs: 900000 })
-      rm(specFile, { force: true }).catch(() => {})
+      const result = await runPython(['-c', code], { timeoutMs: 900000, input: { ...body, runId } })
       let payload = null
       try { payload = JSON.parse((result.out || '').trim().split('\n').pop()) } catch { payload = null }
       if (!payload) {
@@ -1525,7 +1560,7 @@ async function handleApi(req, res) {
       const target = Math.min(900, Math.max(30, Number(body.target) || 210))
       const speed = Math.min(2, Math.max(1, Number(body.speed) || 1.12))
       const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
-      const outDir = join(DATA_ROOT, 'recut', stamp)
+      const outDir = join(DATA_ROOT, 'recut', `${stamp}-${randomUUID()}`)
       await mkdir(outDir, { recursive: true })
       const outFile = join(outDir, `原片混剪-${stamp}.mp4`)
       const specFile = join(outDir, 'spec.json')
@@ -1610,7 +1645,7 @@ async function handleApi(req, res) {
         'ok, why = voice_clone.clone_available({"voiceClone": cfg})',
         'print(json.dumps({"ok": ok, "why": why}, ensure_ascii=False))'
       ].join('\n')
-      const result = await runPython(['-c', code], { timeoutMs: 30000 })
+      const result = await runPython(['-c', code], { timeoutMs: 30000, input: config.voiceClone || {} })
       let payload = { ok: false, why: '探测失败' }
       try { payload = JSON.parse((result.out || '').trim().split('\n').pop()) } catch { /* keep default */ }
       return sendJson(res, 200, { ...payload, config: config.voiceClone || null })
@@ -1620,7 +1655,7 @@ async function handleApi(req, res) {
       const body = await readBody(req)
       const video = String(body.video || '')
       if (!video || !existsSync(video)) return sendJson(res, 400, { ok: false, error: '源视频不存在' })
-      const target = join(DATA_ROOT, 'ref', `${Date.now()}-${Math.round(Number(body.start) || 0)}.wav`)
+      const target = join(DATA_ROOT, 'ref', `${randomUUID()}.wav`)
       await mkdir(dirname(target), { recursive: true })
       const code = [
         'import json, sys',
@@ -1629,11 +1664,8 @@ async function handleApi(req, res) {
         'req = json.loads(sys.stdin.read())',
         'print(json.dumps(voice_clone.extract_reference(req["video"], req["start"], req["end"], req["target"]), ensure_ascii=False))'
       ].join('\n')
-      const spec = JSON.stringify({ video, start: Number(body.start) || 0, end: Number(body.end) || 8, target })
-      const specFile = join(DATA_ROOT, `.voice-ref-${Date.now()}.json`)
-      await writeFile(specFile, spec, 'utf8')
-      const result = await runPython(['-c', code], { timeoutMs: 120000 })
-      rm(specFile, { force: true }).catch(() => {})
+      const input = { video, start: Number(body.start) || 0, end: Number(body.end ?? 8), target }
+      const result = await runPython(['-c', code], { timeoutMs: 120000, input })
       let payload = null
       try { payload = JSON.parse((result.out || '').trim().split('\n').pop()) } catch { payload = null }
       if (!payload) return sendJson(res, 500, { ok: false, error: (result.err || '提取失败').slice(-400) })
@@ -1686,13 +1718,9 @@ async function handleApi(req, res) {
           const applied = await runReviewJson('apply', spec, { timeoutMs: 60000 })
           if (applied.ok === false) return sendJson(res, 400, applied)
           if (projectId) {
-            const project = await loadProject(projectId)
-            project.config = project.config || {}
-            project.config.sourceMode = 'custom'
-            project.config.customScript = String(applied.text || '')
-            project.config.videoSpeed = 1        // 变速一律关闭
-            project.updatedAt = new Date().toISOString()
-            await saveProject(projectId, project)
+            await updateProject(projectId, (project) => {
+              project.config = { ...project.config, sourceMode: 'custom', customScript: String(applied.text || ''), videoSpeed: 1 }
+            })
           }
           // 确认文案的同时把「每句 → 哪一帧」写死，渲染端照它剪
           const pinnedFile = await writePinnedShots(runId, projectId, body.style || '')
@@ -1707,7 +1735,7 @@ async function handleApi(req, res) {
           const state = await runReviewJson('state', { runId }, { timeoutMs: 60000 })
           const projectId = state?.state?.projectId || body.projectId || ''
           const spec = {
-            runId, force: Boolean(body.force), autoApply: true,
+            runId, force: Boolean(body.force), autoApply: body.autoApply !== false,
             style: body.style || '',
             copyModel: String(body.copyModel || '').trim(),
             wordCountAuto: body.wordCountAuto !== false,
@@ -1864,7 +1892,7 @@ async function handleApi(req, res) {
 
     if (path === `${PREFIX}/projects` && method === 'POST') {
       const body = await readBody(req)
-      const id = `${slug(body.name, 'project')}-${Date.now().toString(36)}`
+      const id = newProjectId(body.name)
       const now = new Date().toISOString()
       const project = {
         id,
@@ -1883,15 +1911,15 @@ async function handleApi(req, res) {
     if (path.startsWith(`${PREFIX}/projects/`)) {
       const rest = decodeURIComponent(path.slice((PREFIX + '/projects/').length))
       const [rawId, action, ...tail] = rest.split('/')
-      const id = slug(rawId)
-      const project = await loadProject(id).catch(() => null)
+      const project = await loadProject(rawId).catch(() => null)
       if (!project) return sendJson(res, 404, { error: 'project not found' })
+      const id = project.id
 
       if (!action && method === 'GET') return sendJson(res, 200, { project, job: jobs.get(id)?.state ?? null })
 
 
     // ── 文案 ↔ 画面对照 / 微调 ────────────────────────────────────────────
-    if (path === `${PREFIX}/projects/${id}/edl` && method === 'GET') {
+    if (action === 'edl' && !tail.length && method === 'GET') {
       const file = join(projectDir(id), 'output', 'edl.json')
       if (!existsSync(file)) return sendJson(res, 404, { ok: false, error: '还没有 EDL，先跑一次匹配' })
       const raw = JSON.parse(await readFile(file, 'utf8'))
@@ -1911,7 +1939,7 @@ async function handleApi(req, res) {
         }))
       })
     }
-    if (path === `${PREFIX}/projects/${id}/edl` && method === 'POST') {
+    if (action === 'edl' && !tail.length && method === 'POST') {
       const body = await readBody(req)
       const file = join(projectDir(id), 'output', 'edl.json')
       if (!existsSync(file)) return sendJson(res, 404, { ok: false, error: '还没有 EDL' })
@@ -1930,7 +1958,7 @@ async function handleApi(req, res) {
       return sendJson(res, 200, { ok: true, index, start: row.start })
     }
 
-    if (path === `${PREFIX}/projects/${id}/voice` && method === 'GET') {
+    if (action === 'voice' && !tail.length && method === 'GET') {
       const work = join(projectDir(id), 'work')
       const candidates = ['voice.m4a', 'voice.mp3', 'voice.wav']
       const found = candidates.map((name) => join(work, name)).find((file) => existsSync(file))
@@ -1946,17 +1974,18 @@ async function handleApi(req, res) {
     }
 
       if (!action && method === 'DELETE') {
-        await rm(projectDir(id), { recursive: true, force: true })
+        await withProjectLock(id, () => rm(projectDir(id), { recursive: true, force: true }))
         jobs.delete(id)
         return sendJson(res, 200, { ok: true })
       }
       if (action === 'update' && method === 'POST') {
         const body = await readBody(req)
-        // 空数组视为「没传」：历史事故是一次 update 只带 config，materials 被清成 0 条
-        const nextMaterials = Array.isArray(body.materials) && body.materials.length ? body.materials : project.materials
-        Object.assign(project, { config: body.config ?? project.config, materials: nextMaterials, name: body.name ?? project.name, updatedAt: new Date().toISOString() })
-        await saveProject(id, project)
-        return sendJson(res, 200, { project })
+        const updated = await updateProject(id, (latest) => {
+          if (Array.isArray(body.materials)) latest.materials = body.materials
+          if (body.config != null) latest.config = body.config
+          if (body.name != null) latest.name = body.name
+        })
+        return sendJson(res, 200, { project: updated })
       }
       if (action === 'publish') {
         const publishPath = join(projectDir(id), 'output', 'publish.json')
@@ -2087,21 +2116,20 @@ async function handleApi(req, res) {
       }
       if (action === 'run' && method === 'POST') {
         const body = await readBody(req)
-        if (body.materials) project.materials = body.materials
-        if (body.config) project.config = body.config
-        project.updatedAt = new Date().toISOString()
-        await saveProject(id, project)
-        const running = jobs.get(id)
-        // A stale record can survive an earlier run in the same Host process;
-        // only refuse when the tracked child is actually still alive.
-        if (running?.proc) {
-          const alive = running.proc.exitCode === null && running.proc.signalCode === null
-          if (alive) return sendJson(res, 409, { error: '任务正在运行' })
-          running.proc = null
-        }
-        const mode = ['plan', 'review', 'render-from-review', 'rematch', 'render-existing'].includes(body.mode) ? body.mode : 'full'
-        const { state } = startJob(project, mode)
-        return sendJson(res, 200, { jobId: id, state })
+        return await withProjectLock(id, async () => {
+          const proc = jobs.get(id)?.proc
+          if (proc && proc.exitCode === null && proc.signalCode === null) {
+            return sendJson(res, 409, { error: '任务正在运行' })
+          }
+          const latest = await loadProject(id)
+          if (Array.isArray(body.materials)) latest.materials = body.materials
+          if (body.config) latest.config = body.config
+          latest.updatedAt = new Date().toISOString()
+          await saveProject(id, latest)
+          const mode = ['plan', 'review', 'render-from-review', 'rematch', 'render-existing'].includes(body.mode) ? body.mode : 'full'
+          const { state } = startJob(latest, mode)
+          return sendJson(res, 200, { jobId: id, state })
+        })
       }
       if (action === 'status') {
         const job = jobs.get(id)

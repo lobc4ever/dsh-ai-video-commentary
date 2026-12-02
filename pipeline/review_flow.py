@@ -35,6 +35,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from asr_inputs import LANG_MAP, cache_key
+
 # ── 环境 ────────────────────────────────────────────────────────────────────
 
 GATEWAY = (os.environ.get("DSH_AI_VIDEO_GATEWAY") or "http://127.0.0.1:8326/v1").rstrip("/")
@@ -619,11 +621,12 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
     materials = [str(item) for item in (state.get("materials") or []) if item]
     existing = params.get("srt") or state.get("srt") or ""
     mode = (params.get("asrMode") or state.get("asrMode") or "auto").lower()
+    force = mode == "force" or bool(params.get("force"))
 
     if not materials:
         materials = [state.get("video") or ""] if state.get("video") else []
 
-    if existing and Path(existing).is_file() and mode != "force":
+    if existing and Path(existing).is_file() and not force:
         shutil.copyfile(existing, target)
         log.append(f"使用现成字幕：{existing}")
         origin = "现成字幕"
@@ -635,6 +638,8 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
         offset = 0.0
         total_started = time.time()
         hit = 0
+        language = params.get("languageCode") or state.get("languageCode") or "zh"
+        language = LANG_MAP.get(language, language)
         for index, material in enumerate(materials, start=1):
             path = Path(material)
             live(100 * (index - 1) / max(1, len(materials)),
@@ -642,8 +647,9 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
             if not path.is_file():
                 log.append(f"  第 {index} 集素材不存在，跳过：{path.name}")
                 continue
-            cached = cache_dir / f"{path.stem}.srt"
-            if cached.is_file() and cached.stat().st_size > 0 and state.get("reuseAsr", True):
+            key = cache_key(path, ASR_URL, language)
+            cached = cache_dir / f"{key}.srt"
+            if not force and state.get("reuseAsr", True) and cached.is_file() and cached.stat().st_size:
                 body = cached.read_text(encoding="utf-8-sig")
                 hit += 1
                 log.append(f"  第 {index} 集复用缓存：{path.name}")
@@ -651,10 +657,16 @@ def stage_asr(state: dict, out: Path, params: dict) -> tuple[dict, list[str], li
                 started = time.time()
                 live(100 * (index - 1) / max(1, len(materials)) + 10 / max(1, len(materials)),
                      f"第 {index} 集：抽音频完成，正在语音识别…")
-                audio = extract_audio(str(path), cache_dir / f"{path.stem}.wav")
-                body = asr_transcribe_safe(audio, language=state.get("languageCode") or "zh")
-                cached.write_text(body, encoding="utf-8")
-                audio.unlink(missing_ok=True)
+                attempt = cache_dir / uuid.uuid4().hex
+                audio = extract_audio(str(path), attempt.with_suffix(".wav"))
+                temporary = attempt.with_suffix(".srt.tmp")
+                try:
+                    body = asr_transcribe_safe(audio, language=language)
+                    temporary.write_text(body, encoding="utf-8")
+                    temporary.replace(cached)
+                finally:
+                    audio.unlink(missing_ok=True)
+                    temporary.unlink(missing_ok=True)
                 log.append(f"  第 {index} 集转写完成 {time.time() - started:.1f}s：{path.name}")
             duration = float(probe(str(path)).get("duration") or 0) or (max(
                 (_srt_seconds(m.group(0)) for m in re.finditer(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}", body)), default=0.0))
@@ -1494,13 +1506,20 @@ def _reap_stale(state: dict, *, max_idle: float = 1800.0) -> bool:
     return changed
 
 def action_start(spec: dict) -> dict:
-    run_id = spec.get("runId") or f"r{datetime.now().strftime('%m%d%H%M%S')}"
+    run_id = spec.get("runId") or f"r{datetime.now():%m%d%H%M%S}-{uuid.uuid4().hex}"
     materials = [str(item) for item in (spec.get("materials") or []) if item]
     video = str(spec.get("video") or "")
     if not video and materials:
         video = materials[0]
     if not video or not Path(video).is_file():
         raise FileNotFoundError(f"源视频不存在: {video or '（未提供）'}")
+    directory_name = re.sub(r"[^0-9A-Za-z_.-]", "_", run_id)
+    if directory_name in ("", ".", ".."):
+        raise ValueError("工作流标识无效")
+    root = review_root()
+    if any((candidate / directory_name).exists() for candidate in _all_roots()):
+        raise FileExistsError(f"工作流已存在: {run_id}")
+    (root / directory_name).mkdir(exist_ok=False)
     state = {
         "runId": run_id,
         "createdAt": datetime.now().isoformat(timespec="seconds"),
@@ -1520,6 +1539,8 @@ def action_start(spec: dict) -> dict:
         "useFacts": bool(spec.get("useFacts", True)),
         "sceneThreshold": float(spec.get("sceneThreshold") or 0.3),
         "asrMode": spec.get("asrMode") or "auto",
+        "reuseAsr": spec.get("reuseAsr", True),
+        "languageCode": spec.get("languageCode") or "zh",
         "stages": {key: {"key": key, "status": "pending", "verdict": "pending", "note": "",
                          "summary": None, "artifacts": [], "log": [], "seconds": None,
                          "startedAt": None, "finishedAt": None, "error": None} for key in STAGE_KEYS},
@@ -2667,6 +2688,11 @@ def _finalize_groups(rows: list, groups: list, ep_index: dict) -> list:
         ep = int(row.get("episode") or 0)
         t = float(row.get("t") or 0.0)
         dur = max(1.8, float(row.get("seconds") or 3.5))
+        if row.get("frameFrom") in ("cue", "llm"):
+            # This timestamp was deliberately preserved above. It also becomes
+            # the reference for positioning the next unanchored sentence.
+            prev_ep, prev_t, prev_dur = ep, t, dur
+            continue
         entry = pick_episode_entry(ep_index or {}, ep) or {}
         limit = max(0.0, float(entry.get("duration") or 0.0) - 0.5)
         remain = max(0, total_rows - 1 - idx)
@@ -2961,7 +2987,8 @@ def action_list(spec: dict) -> dict:
         except Exception:  # noqa: BLE001
             continue
         public = public_state(state)
-        rows.append({"runId": public["runId"], "name": public.get("name"), "video": public.get("video"),
+        rows.append({"runId": public["runId"], "projectId": public.get("projectId", ""),
+                     "name": public.get("name"), "video": public.get("video"),
                      "createdAt": public.get("createdAt"), **public["counts"]})
     return {"ok": True, "runs": rows[:50], "stages": STAGES,
             "reviewRoot": str(review_root())}

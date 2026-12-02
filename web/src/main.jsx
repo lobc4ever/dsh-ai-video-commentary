@@ -3374,7 +3374,11 @@ function App() {
             projectName={project?.name || ''}
             materials={materials}
             config={config}
-            onRender={(mode) => startRun(mode)}
+            onRender={async (ownerId) => {
+              const result = await api(`/projects/${encodeURIComponent(ownerId)}/resume`, { method: 'POST' })
+              if (ownerId === project?.id) setStatus(result.state)
+              notify('已提交渲染')
+            }}
           />
           </ReviewBoundary>
         ) : null}
@@ -3979,10 +3983,16 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
   const [pickedId, setPickedId] = useState(projectId || '')
   const [projectMaterials, setProjectMaterials] = useState([])
   const [projectConfig, setProjectConfig] = useState(null)
+  const selectedProject = useRef(pickedId)
+  selectedProject.current = pickedId
+  const runRequest = useRef(0)
   const [rendered, setRendered] = useState('')
   const [asrOk, setAsrOk] = useState(null)
   const [edlRows, setEdlRows] = useState([])
-  const [appliedOk, setAppliedOk] = useState(false)
+  const [appliedRun, setAppliedRun] = useState('')
+  const appliedOk = Boolean(data && appliedRun === data.runId && (!data.projectId || data.projectId === pickedId))
+  const selectedRun = useRef('')
+  selectedRun.current = data?.runId || ''
   const [edlPreview, setEdlPreview] = useState(null)
   const edlVideoRef = useRef(null)
   const [edlOpen, setEdlOpen] = useState(false)
@@ -4010,20 +4020,30 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
   }
 
   const openRun = async (runId) => {
+    if (selectedProject.current !== pickedId) return
+    const request = ++runRequest.current
     try {
       const payload = await api(`/review/${encodeURIComponent(runId)}`)
+      if (request !== runRequest.current || pickedId !== selectedProject.current) return
+      const owner = payload.state.projectId || pickedId
+      if (owner !== pickedId) return
+      if (runId !== selectedRun.current) {
+        setCopyMapOpen(false)
+        setCopyMap(null)
+        setVariants([])
+      }
       setData(payload.state)
       try {
-        const owner = payload.state?.projectId || ''
         if (owner) localStorage.setItem('aiv.review.run.' + owner, runId)
-        if (pickedId) localStorage.setItem('aiv.review.run.' + pickedId, runId)
       } catch { /* 隐私模式忽略 */ }
       const copyStage = (payload.state.stages || []).find((item) => item.key === 'copy')
       const manifest = (copyStage?.artifacts || []).find((file) => /06-copy\.json$/i.test(String(file)))
       if (manifest) {
         fetch(`${API}/review-file?runId=${encodeURIComponent(runId)}&path=${encodeURIComponent(manifest)}`)
           .then((response) => response.json())
-          .then((list) => setVariants(Array.isArray(list) ? list : []))
+          .then((list) => {
+            if (request === runRequest.current) setVariants(Array.isArray(list) ? list : [])
+          })
           .catch(() => {})
       } else {
         setVariants([])
@@ -4051,32 +4071,39 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
   }, [])
 
   useEffect(() => {
-    if (!pickedId) { setProjectMaterials([]); setProjectConfig(null); return }
+    let alive = true
+    setProjectMaterials([])
+    setProjectConfig(null)
+    if (!pickedId) return
     void api(`/projects/${encodeURIComponent(pickedId)}`)
       .then((payload) => {
+        if (!alive) return
         const project = payload.project || {}
         setProjectMaterials(project.materials || [])
         setProjectConfig(project.config || null)
       })
-      .catch(() => { setProjectMaterials([]); setProjectConfig(null) })
+      .catch(() => {})
+    return () => { alive = false }
   }, [pickedId])
 
-  // 只有「换项目（换剧）」时才决定显示哪条工作流：
-  //   ① 该项目上次打开的 run → 恢复它（即使它的 projectId 与当前项目不一致）
-  //   ② 否则该项目最新一条 run
-  //   ③ 都没有 → 不动（页面保留现状，显示「还没有流程」的引导）
+  // 切项目时仅恢复属于这个项目的流程。
   useEffect(() => {
     let alive = true
+    ++runRequest.current
+    setData(null)
+    setCopyMapOpen(false)
+    setAppliedRun('')
+    setAutoRender(false)
+    setVariants([])
+    setPipe(null)
     const restore = async () => {
       const rows = await refreshList()
       if (!alive || !Array.isArray(rows)) return
       const storeKey = pickedId ? 'aiv.review.run.' + pickedId : ''
       const remembered = storeKey ? localStorage.getItem(storeKey) : ''
       const matched = rows.filter((run) => run.projectId === pickedId)
-      const target = (remembered && rows.some((run) => run.runId === remembered))
-        ? remembered
-        : (matched[0]?.runId || '')
-      if (!target || data?.runId === target) return
+      const target = matched.find((run) => run.runId === remembered)?.runId || matched[0]?.runId
+      if (!target) return
       void openRun(target)
     }
     void restore()
@@ -4088,7 +4115,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
     let alive = true
     const pull = async () => {
       try {
-        const status = await api(`/projects/${encodeURIComponent(pickedId)}/status`)
+        const { state: status } = await api(`/projects/${encodeURIComponent(pickedId)}/status`)
         if (!alive) return
         const phase = String(status?.phase || '')
         if (PIPE_PHASES[phase] && !['done', 'plan', 'idle', 'failed', 'created', 'canceled'].includes(phase)) {
@@ -4109,7 +4136,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
     void pull()
     const timer = setInterval(pull, 1500)
     return () => { alive = false; clearInterval(timer) }
-  }, [projectId])
+  }, [pickedId])
   useEffect(() => {
     const anyRunning = (data?.stages || []).some((item) => item.status === 'running')
     if (!anyRunning) return undefined
@@ -4139,15 +4166,18 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
   })()
 
   useEffect(() => {
-    if (!data || !autoRender || !onRender) return
+    if (!data || !autoRender || !onRender || !pickedId || (data.projectId && data.projectId !== pickedId)) return
     const stages = data.stages || []
     const allDone = stages.length > 0 && stages.every((item) => item.status === 'done')
     if (allDone && rendered !== data.runId) {
       setRendered(data.runId)
       setMsg('六步全部完成 → 自动开始渲染成片')
-      onRender('render-from-review')
+      api(`/review/${encodeURIComponent(data.runId)}/apply`, {
+        method: 'POST', body: JSON.stringify({ projectId: pickedId, style: form.styles[0] || '' }),
+        timeoutMs: 5 * 60 * 1000
+      }).then((applied) => onRender(applied.projectId)).catch((error) => setMsg(error.message))
     }
-  }, [data, autoRender, onRender, rendered])
+  }, [data, pickedId, autoRender, onRender, rendered, form.styles])
 
   useEffect(() => {
     if (!stage) return
@@ -4168,6 +4198,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
         method: 'POST',
         body: JSON.stringify({
           force: false,
+          autoApply: !autoRender,
           style: form.styles[0] || '第三人称剧情',
           copyModel: form.copyModel || 'ai-hive/gemini-4-argon',
           wordCountAuto: true
@@ -4238,6 +4269,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
       const payload = await api(`/review/${encodeURIComponent(data.runId)}/copy-map`, {
         method: 'POST', body: JSON.stringify({ style })
       })
+      if (pickedId !== selectedProject.current || data.runId !== selectedRun.current) return
       setCopyMap(payload)
       setCopyMapOpen(true)
       setMsg(`文案 ${payload.lines} 句 / ${payload.chars} 字，画面已逐句对好——确认后点「确认文案，生成完整视频」`)
@@ -4305,7 +4337,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
     }
   }
 
-  const effectiveMaterials = projectMaterials.length ? projectMaterials : (materials || [])
+  const effectiveMaterials = pickedId === projectId && !projectConfig ? (materials || []) : projectMaterials
   // 解说字数自动：按素材集数走 skill 档位表，用户不用填（改集数会自动跟着变）
   const autoPlan = planForEpisodes(effectiveMaterials.length)
   const autoWordCount = autoPlan ? autoPlan.chars : Number(form.wordCount) || 500
@@ -4393,7 +4425,9 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
           title={appliedOk
             ? '按确认过的文案 + 对应表拼成片'
             : '先点左边「① 确认文案」，确认后这里才会亮'}
-          onClick={() => { setMsg('开始生成视频（按确认过的文案与对应表）…'); if (onRender) onRender('render-from-review') }}>
+          onClick={async () => {
+            try { await onRender(data.projectId || pickedId) } catch (error) { setMsg(error.message) }
+          }}>
           {appliedOk ? '② 生成视频' : '② 生成视频 ⏳'}
         </button>
           <button type="button" className="fbtn ghost" disabled={!data} onClick={async () => {
@@ -4428,7 +4462,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
               setVariants([])
               setCopyMap(null)
               setCopyMapOpen(false)
-              setAppliedOk(false)
+              setAppliedRun('')
               try { if (pickedId) localStorage.removeItem('aiv.review.run.' + pickedId) } catch { /* ignore */ }
             }}>新建流程</button>
         </span>
@@ -4603,10 +4637,10 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
                           onClick={async () => {
                             try {
                               const result = await api(`/review/${encodeURIComponent(data.runId)}/apply`, {
-                                method: 'POST', body: JSON.stringify({ style: item.style })
+                                method: 'POST', body: JSON.stringify({ style: item.style, projectId: pickedId })
                               })
                               setMsg(`已写入 script_review.json（${result.style}，${result.lines} 句）——确认文案后点右上「生成视频」`)
-                              setAppliedOk(true)
+                              setAppliedRun(data.runId)
                             } catch (error) {
                               setMsg(String(error.message || error))
                             }
@@ -4744,7 +4778,7 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
                     })
                     setCopyMapOpen(false)
                     setMsg(`已锁定 ${applied.lines || '?'} 句文案${applied.pinned ? ' + 画面对应表' : ''}，开始生成…`)
-                    if (onRender) onRender('render-from-review')
+                    await onRender(applied.projectId)
                   } catch (error) {
                     setMsg(`确认失败：${String(error.message || error)}`)
                   }
@@ -4945,7 +4979,14 @@ function ReviewPage({ api, API, projectId, projectName, materials, config, onRen
           历史：{runs.slice(0, 10).map((run) => (
             <button key={run.runId} type="button" className="fbtn ghost"
               style={{ marginRight: 6, padding: '2px 8px', fontSize: 11 }}
-              onClick={() => openRun(run.runId)}>
+              onClick={() => {
+                if (run.projectId && run.projectId !== pickedId) {
+                  localStorage.setItem('aiv.review.run.' + run.projectId, run.runId)
+                  setPickedId(run.projectId)
+                } else {
+                  void openRun(run.runId)
+                }
+              }}>
               {run.runId}（{run.reviewed}/{run.total}）
             </button>
           ))}

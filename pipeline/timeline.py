@@ -137,27 +137,29 @@ def build_edl(lines: list[dict], story: dict, target_ratio: float = 0.45,
     per_clip = None
     if clip_blocks:
         per_clip = max(CLIP_MIN, min(CLIP_MAX, wanted / len(clip_blocks)))
+    # A climax may use up to ten seconds when the regular six-second
+    # allocations cannot meet the requested ratio. Stay inside the source beat.
+    for block in clip_blocks:
+        block["clip_length"] = min(per_clip, max(CLIP_MIN, block["clip"]["_span"]))
+    extra = max(0.0, wanted - sum(block["clip_length"] for block in clip_blocks))
 
     # ② 展开
     plan: list[dict] = []
-    achieved = 0.0
     for block in blocks:
         clip = block.get("clip")
         if clip is not None:
             # 优先用 per_clip（按目标占比推出）；不足 3s 的段最少取 3s
-            base = per_clip if per_clip is not None else clip["_span"]
-            stretch = min(CLIP_MAX, max(CLIP_MIN, clip["_span"] * 1.5, base))
-            length = min(stretch, max(CLIP_MIN, base))
-            remain = wanted - achieved
-            if remain > length and clip["_span"] >= CLIP_MAX:
-                length = CLIP_MAX
+            length = block["clip_length"]
+            if clip.get("id") in (drama.get("hook_beat"), drama.get("cliff_beat")):
+                extension = min(extra, max(0.0, min(10.0, clip["_span"]) - length))
+                length += extension
+                extra -= extension
             plan.append({
                 "track": "CLIP", "duration": round(length, 3),
                 "source": clip.get("episode"), "sourceIn": clip.get("start"),
                 "sourceOut": _ts(clip["_start"] + length), "beat": clip.get("id"),
                 "text": clip.get("title") or str(clip.get("what") or "")[:40],
             })
-            achieved += length
         plan.append({
             "track": "COVER", "duration": round(block["seconds"], 3),
             "beat": block.get("beat") or (clip.get("id") if clip else ""),

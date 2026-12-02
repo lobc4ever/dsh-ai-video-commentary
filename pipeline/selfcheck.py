@@ -584,7 +584,7 @@ def case_unit() -> None:
     R.build_ass(
         [{"index": 0, "text": "这一句是译文", "start": 0.0, "duration": 2.0}],
         ass_dir, 1080, 1920,
-        {"font": "SimHei", "size": "large", "color": "#FFCC00", "outline": 0,
+        {"font": "SimHei", "size": "large", "scale": 1, "color": "#FFCC00", "outline": 0,
          "outlineColor": "#112233", "position": "middle", "maxChars": 8, "bilingual": True},
         {0: "source"},
     )
@@ -687,8 +687,8 @@ def case_unit() -> None:
     dlines = ["你凭什么", "我早就受够了", "滚出去", "这是我应得的", "他当场就跪下了", "别拿这个威胁我"]
     dtrans = [
         {"name": f"{i:02d}.mp4", "path": f"d{i:02d}.mp4", "language": "zh", "duration": 60,
-         "segments": [{"start": s * 4.0, "end": s * 4.0 + 3.6, "text": t, "words": []}
-                      for s, t in enumerate(dlines * 3)]}
+         "segments": [{"start": s * 4.0, "end": s * 4.0 + 3.6, "text": t + "。", "words": []}
+                      for s, t in enumerate((dlines * 3)[:15])]}
         for i in range(8)
     ]
     dcues = [
@@ -699,7 +699,8 @@ def case_unit() -> None:
     ]
     dproject = {"config": R.normalize_config({"config": {
         "writingStyle": "drama_viral", "narrationMode": "insert",
-        "hotOpening": True, "trimIntroOutro": True}}), "materials": dmat}
+        "hotOpening": False, "openingFromFirst": False, "originalTailSeconds": 0,
+        "trimIntroOutro": True}}), "materials": dmat[:4]}
     ddir = FIXTURE / ".unit-edl-drama"
     ddir.mkdir(parents=True, exist_ok=True)
     try:
@@ -707,7 +708,7 @@ def case_unit() -> None:
         R.llm_align_script = lambda *args, **kwargs: {}
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                dedl, _dtc, dsummary = R.match_stage(dproject, [dict(c) for c in dcues], dtrans, ddir)
+                dedl, _dtc, dsummary = R.match_stage(dproject, [dict(c) for c in dcues], dtrans[:4], ddir)
         finally:
             R.llm_align_script = original_llm
         dorig = [item for item in dedl if item["kind"] == "original"]
@@ -731,7 +732,8 @@ def case_unit() -> None:
                     "start": len(scues) * 1.2, "duration": 1.2, "end": (len(scues) + 1) * 1.2,
                 })
         sproject = {"config": R.normalize_config({"config": {
-            "writingStyle": "drama_viral", "narrationMode": "full", "hotOpening": False}}),
+            "writingStyle": "drama_viral", "narrationMode": "full", "hotOpening": True,
+            "openingFromFirst": False}}),
             "materials": dmat}
         sdir = FIXTURE / ".unit-edl-sentence"
         sdir.mkdir(parents=True, exist_ok=True)
@@ -740,6 +742,8 @@ def case_unit() -> None:
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 sedl, _stc, _ssum = R.match_stage(sproject, [dict(c) for c in scues], dtrans, sdir)
+                original_opening = {**sproject, "config": {**sproject["config"], "openingFromFirst": True}}
+                openedl, _, _ = R.match_stage(original_opening, [dict(c) for c in scues], dtrans, sdir)
         finally:
             R.llm_align_script = original_llm
         spans: dict[int, set[int]] = {}
@@ -751,11 +755,12 @@ def case_unit() -> None:
         broken = {sid: sorted(shots) for sid, shots in spans.items() if len(shots) > 1}
         # 第一整句现在挂在爆款开头（hook 段）上：19 个旁白镜头 + 1 个钩子，
         # 之前那句的配音是直接被丢掉的（开场 9 秒只有画面没人说话）。
-        hook_rows = [item for item in sedl if item.get("kind") == "hook"]
+        hook_rows = [item for item in sedl if item.get("isHook")]
         hook_cues = [cue for row in hook_rows for cue in R.entry_cue_indices(row)]
         hook_sentences = {int(scues[cue]["sentence"]) for cue in hook_cues}
         check("U35 一句一镜：同一句话不跨镜头",
-              not broken and len(spans) == 19 and hook_sentences == {0},
+              not broken and set(spans) == set(range(20)) and hook_sentences == {0}
+              and hook_cues == [0, 1],
               f"{len(spans)} 句 / 拆开的 {len(broken)} 句 / 钩子句 {sorted(hook_sentences)}")
         mixed = []
         for item in sedl:
@@ -765,6 +770,9 @@ def case_unit() -> None:
             if len(sentence_ids) > 1:
                 mixed.append(sorted(sentence_ids))
         check("U35b 不同解说句不得合并进同一镜头", not mixed, str(mixed[:3]))
+        spoken = [cue for row in openedl if row.get("kind") == "narration" for cue in R.entry_cue_indices(row)]
+        check("U35c 原声开头之后完整保留第一句及后续配音",
+              openedl[0]["kind"] == "original" and spoken == list(range(len(scues))), str(spoken[:6]))
     except Exception as error:  # noqa: BLE001
         check("U35 一句一镜：同一句话不跨镜头", False, f"{type(error).__name__}: {error}")
 
@@ -1158,19 +1166,21 @@ def case_unit() -> None:
         {"text": "他偷偷倒掉碗里的白酒，假装喝多后进厨房把两瓶酒调了个包，又若无其事地回到座位上。",
          "punch": True, "beat": "twist"},
     ])
-    check("U29 超长句拆短：非首句全部 ≤20 字、首句钩子不拆、保留 punch/beat",
-          all(len(item["text"]) <= D.LINE_MAX_CHARS for item in split[1:])
+    check("U29 超长句按标点拆短，首句钩子不拆，保留 punch/beat 和原文",
+          all(len(item["text"]) <= D.LINE_MAX_CHARS + D.LINE_SPLIT_LOOKAHEAD + 1 for item in split[1:])
           and len(split) >= 3 and split[0]["text"].startswith("结婚纪念日当天")
           and split[1].get("punch") is True and split[1].get("beat") == "twist"
-          and not any(item["text"].endswith(("，", "、")) for item in split),
+          and "".join(item["text"] for item in split[1:]) ==
+          "他偷偷倒掉碗里的白酒，假装喝多后进厨房把两瓶酒调了个包，又若无其事地回到座位上。"
+          and all(item["text"].endswith(("，", "。")) for item in split[1:]),
           " / ".join(item["text"] for item in split))
 
     base = dict(cue_text="他当场把离婚协议推过去", cue_punch=False, shot_index=5,
                 remaining_cues=40, elapsed=100.0, last_insert_at=0.0,
                 inserted_seconds=0.0, planned_seconds=600.0, insert_every=5)
-    check("U30 原声穿插节流：前2镜头不插 / 间隔<14s 不插 / 超预算不插 / 爆点插",
+    check("U30 原声穿插节流：前2镜头不插 / 间隔不足不插 / 超预算不插 / 爆点插",
           D.should_insert_original(**{**base, "shot_index": 1}) is False
-          and D.should_insert_original(**{**base, "last_insert_at": 90.0}) is False
+          and D.should_insert_original(**{**base, "last_insert_at": 100.0 - D.DRAMA_MIN_GAP_SECONDS + 0.1}) is False
           and D.should_insert_original(**{**base, "inserted_seconds": 700.0}) is False
           and D.should_insert_original(**{**base, "cue_punch": True}) is True
           and D.should_insert_original(**{**base, "shot_index": 5, "cue_text": "她脸都白了"}) is True,

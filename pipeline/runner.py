@@ -32,12 +32,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+from asr_inputs import LANG_MAP, cache_key
 
 FFMPEG = os.environ.get("DSH_AI_VIDEO_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("DSH_AI_VIDEO_FFPROBE", "ffprobe")
@@ -152,13 +155,6 @@ except Exception:  # noqa: BLE001
 # 默认强制普通 HTTP 下载（环境显式设置时不覆盖），并关闭 Windows 符号链接告警。
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-
-LANG_MAP = {
-    "zh": "zh", "yue": "yue", "en": "en", "jp": "ja", "kor": "ko", "fra": "fr",
-    "de": "de", "spa": "es", "ru": "ru", "it": "it", "th": "th", "vie": "vi",
-    "fil": "tl", "hi": "hi", "nl": "nl", "ukr": "uk", "tur": "tr", "id": "id",
-    "ar": "ar", "sr": "sr", "ms": "ms", "pt": "pt",
-}
 
 # Compatibility shim: faster-whisper passes `metadata_errors=` to av.open(), which
 # newer PyAV builds (observed 19.x) no longer accept. PyAV's open() is a C builtin
@@ -2241,6 +2237,25 @@ def needs_asr(config: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def transcript_key(material: dict, config: dict) -> str:
+    model, _ = resolve_whisper_model(config)
+    return cache_key(Path(material["path"]), model, str(config.get("sourceLang") or "zh"))
+
+
+def reusable_transcript(project: dict, out: Path) -> list[dict]:
+    try:
+        entries = json.loads((out / "transcript.json").read_text("utf-8"))
+        materials = project.get("materials", [])
+        if not entries or len(entries) != len(materials):
+            return []
+        if all(entry["cacheKey"] == transcript_key(material, project["config"])
+               for entry, material in zip(entries, materials)):
+            return entries
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return []
+
+
 def asr_stage(project: dict, work: Path, out: Path) -> list[dict]:
     config = project.get("config", {})
     need, reason = needs_asr(config)
@@ -2267,6 +2282,10 @@ def asr_stage(project: dict, work: Path, out: Path) -> list[dict]:
     results = []
     total = len(materials) or 1
     for index, material in enumerate(materials):
+        try:
+            key = transcript_key(material, config)
+        except OSError:
+            key = None  # The existing per-material error handling can skip a missing file.
         emit(phase="asr", progress=25 + int(15 * index / total), message=f"转写 {material.get('name')} ({index + 1}/{total})")
 
         def _transcribe(use_vad: bool):
@@ -2306,6 +2325,7 @@ def asr_stage(project: dict, work: Path, out: Path) -> list[dict]:
                 material_segments, info = [], None
         results.append({
             "name": material.get("name"),
+            "cacheKey": key if info is not None else None,
             "path": material["path"],
             "language": getattr(info, "language", language),
             "duration": float(getattr(info, "duration", 0) or material.get("duration") or 0),
@@ -3965,8 +3985,9 @@ def tts_stage(project: dict, script: dict, work: Path, out: Path) -> list[dict]:
                             clone_synthesize, spoken, str(raw), config
                         )
                         if ok_clone:
-                            produced.append((index, raw))
-                            return index, raw
+                            if _tts_audio_ok(raw):
+                                return index, raw
+                            detail = "克隆服务返回的音频无声或无法解码"
                         print(json.dumps({"phase": "tts", "voiceCloneFallback": detail,
                                           "line": index}, ensure_ascii=False), flush=True)
                     communicate = edge_tts.Communicate(spoken, voice, rate=rate, pitch=pitch, volume=volume)
@@ -4775,6 +4796,7 @@ def load_pinned_shots(out: Path) -> list[dict]:
                 continue
             if path:
                 clean.append({
+                    "path": path,
                     "name": Path(path).name,
                     "t": t,
                     "text": str(row.get("text") or ""),
@@ -4795,7 +4817,7 @@ def load_pinned_shots(out: Path) -> list[dict]:
                 payload = review_flow.action_copy_map(
                     {"runId": run_id, "style": str(review.get("style") or "")})
                 rows = payload.get("rows") or []
-                derived = [{"name": Path(str(row.get("path") or "")).name,
+                derived = [{"name": Path(str(row.get("path") or "")).name, "path": row.get("path"),
                             "t": float(row.get("t") or 0.0),
                             "text": str(row.get("text") or ""),
                             "no": int(row.get("no") or index + 1)}
@@ -4856,6 +4878,9 @@ def apply_pinned_alignment(aligned: dict, pinned: list[dict], segment_list: list
     for index, sid in enumerate(order):
         row = pinned[index]
         candidates = by_name.get(row["name"]) or []
+        if row.get("path"):
+            exact = [seg for seg in candidates if seg.get("path") and Path(seg["path"]) == Path(row["path"])]
+            candidates = exact or (candidates if len({seg.get("path") for seg in candidates}) == 1 else [])
         if not candidates:
             continue
         target_t = float(row.get("t") or 0.0)
@@ -4869,13 +4894,14 @@ def apply_pinned_alignment(aligned: dict, pinned: list[dict], segment_list: list
         seg_start = float(seg_copy.get("start") or 0.0)
         seg_end = float(seg_copy.get("end") or seg_start + float(seg_copy.get("duration") or 0.0))
         # 仅当同一集连续两句几乎完全重合（<0.8s）时小幅错开，避免跨场景漂移
-        prev_t = last_used_t.get(row["name"], -1e9)
+        source = seg_copy.get("path") or row["name"]
+        prev_t = last_used_t.get(source, -1e9)
         if abs(target_t - prev_t) < 0.8:
             target_t = min(max(seg_start, prev_t + 1.5), max(seg_start, seg_end - 1.0))
         if seg_start <= target_t < seg_end - 0.5:
             seg_copy["start"] = round(target_t, 2)
             seg_copy["duration"] = round(max(0.8, seg_end - target_t), 2)
-        last_used_t[row["name"]] = float(seg_copy.get("start") or target_t)
+        last_used_t[source] = float(seg_copy.get("start") or target_t)
         picked[sid] = seg_copy
     return picked
 
@@ -6444,7 +6470,7 @@ def _v3_match_stage(
     head_sec, tail_sec = trim_params(config)
     insert = str(config.get("narrationMode") or "full").lower() == "insert"
     try:
-        original_tail = max(0.0, min(1.5, float(config.get("originalTailSeconds") or 1.0)))
+        original_tail = max(0.0, min(1.5, float(config.get("originalTailSeconds", 1.0))))
     except (TypeError, ValueError):
         original_tail = 1.0
     material_windows = [material_window(material, trim, head_sec, tail_sec) for material in materials]
@@ -6730,6 +6756,8 @@ def _v3_match_stage(
             emit(phase="match", progress=73,
                  message=f"爆款开头：第 1 集原声 {open_start:.1f}s–{open_start + visual_len:.1f}s（纯原片高能开场，播完直进解说）")
     if opening_clip is not None:
+        # A pure original opening carries no narration cues.
+        start_index = 0
         edl.append({
             "kind": "original",
             "cue": None,
@@ -7274,6 +7302,18 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
     total = max(1, len(cues))
     materials_len = len(materials)
 
+    pinned = load_pinned_shots(out)
+    anchors = {}
+    if pinned_matches_script(pinned, cues):
+        sentences = sorted({int(cue.get("sentence", i)) for i, cue in enumerate(cues)})
+        for sentence, row in zip(sentences, pinned):
+            matches = [i for i, material in enumerate(materials) if Path(material["path"]) == Path(row["path"])]
+            if not matches:
+                matches = [i for i, material in enumerate(materials) if Path(material["path"]).name == row["name"]]
+            if len(matches) != 1:
+                raise ValueError(f"无法定位确认过的素材：{row['path']}")
+            anchors[sentence] = (matches[0], row["t"])
+
     edl: list[dict] = []
     if config.get("hotOpening"):
         edl.append(make_hook(materials, windows, cursors))
@@ -7284,8 +7324,16 @@ def _legacy_match_stage(project: dict, cues: list[dict], transcript: list[dict],
     insert_interval = INSERT_EVERY if total >= 12 else max(3, min(INSERT_EVERY, total // 2 or 1))
 
     for index, cue in enumerate(cues):
-        slot = min(materials_len - 1, int(index * materials_len / total))
-        start, duration = place_narration(windows, cursors, slot, max(0.6, float(cue["duration"])))
+        sentence = int(cue.get("sentence", index))
+        duration = effective_cue_duration(cue)
+        if sentence in anchors:
+            slot, anchor = anchors[sentence]
+            start = round(max(0.0, min(anchor, float(materials[slot]["duration"]) - duration)), 3)
+            anchors[sentence] = (slot, start + duration)
+            cursors[slot] = start + duration
+        else:
+            slot = min(materials_len - 1, int(index * materials_len / total))
+            start, duration = place_narration(windows, cursors, slot, duration)
         edl.append({
             "kind": "narration",
             "cue": cue["index"],
@@ -8600,29 +8648,29 @@ def append_outro(main: Path, outro: Path, final: Path, width: int, height: int, 
     return final
 
 
-def _link_or_copy(source: Path, target: Path) -> None:
-    """优先硬链接（同盘不占空间），已存在且就是同一个文件则直接跳过。"""
-    try:
-        if target.exists():
-            try:
-                if os.path.samefile(source, target):
-                    return
-            except OSError:
-                pass
-            target.unlink()
-        os.link(source, target)
-        return
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        if target.exists() and os.path.samefile(source, target):
-            return
-        shutil.copy2(source, target)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def export_jianying(project_dir: Path) -> dict:
+    out = project_dir / "output"
+    package = out / "剪映导入包"
+    with tempfile.TemporaryDirectory(dir=out, prefix=".jianying-") as staging:
+        staged = Path(staging) / "next"
+        info = _write_jianying_package(project_dir, staged)
+        # Keep the previous package available until every file has been copied.
+        previous = out / f".jianying-previous-{Path(staging).name}"
+        if package.exists():
+            package.rename(previous)
+        try:
+            staged.rename(package)
+        except OSError:
+            if previous.exists():
+                previous.rename(package)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+    emit(phase="export", progress=99, message=f"剪映导入包已生成：{package}")
+    return {"package": str(package), **info}
+
+
+def _write_jianying_package(project_dir: Path, package: Path) -> dict:
     """把成片拆成剪映能直接拖进去的分轨素材包。
 
     剪映 11.x 的 `draft_content.json` 是加密的（实测开头是 base64 串），直接写草稿不可行；
@@ -8630,25 +8678,36 @@ def export_jianying(project_dir: Path) -> dict:
     """
     out = project_dir / "output"
     work = project_dir / "work"
-    package = out / "剪映导入包"
     clips_dir = package / "clips"
     audio_dir = package / "audio"
     clips_dir.mkdir(parents=True, exist_ok=True)
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    clips = sorted(work.glob("clip_*.mp4"))
+    # clips.txt is the ordered list FFmpeg actually concatenated. Older projects
+    # may only have their edit list, or just the numbered slices.
+    concat = work / "clips.txt"
+    edl_file = out / "edl.json"
+    if concat.is_file():
+        lines = concat.read_text(encoding="utf-8-sig").splitlines()
+        clips = [work / Path(line[6:-1]).name for line in lines if line.startswith("file '") and line.endswith("'")]
+    elif edl_file.is_file():
+        edl = json.loads(edl_file.read_text(encoding="utf-8-sig"))
+        rows = edl if isinstance(edl, list) else edl["edl"]
+        clips = [work / f"clip_{i:05d}.mp4" for i in range(len(rows))]
+    else:
+        clips = sorted(work.glob("clip_*.mp4"))
     if not clips:
         raise RuntimeError("没有切片（work/clip_*.mp4），先跑一次成片再导出")
     rows = []
     for index, clip in enumerate(clips, start=1):
         target = clips_dir / f"{index:04d}.mp4"
-        _link_or_copy(clip, target)
+        shutil.copy2(clip, target)
         rows.append((index, target.name, clip.stat().st_size))
 
     for name in ("voice.m4a", "voice.wav", "bgm.m4a"):
         source = work / name
         if source.exists():
-            _link_or_copy(source, audio_dir / name)
+            shutil.copy2(source, audio_dir / name)
 
     cues_path = out / "cues.json"
     srt_lines = []
@@ -8680,9 +8739,7 @@ def export_jianying(project_dir: Path) -> dict:
         "4. 需要原片环境声时，从 clips 里对应片段解绑音频即可\n",
         "utf-8")
 
-    emit(phase="export", progress=99,
-         message=f"剪映导入包已生成：{package}（{len(rows)} 段视频 / {len(srt_lines)} 条字幕）")
-    return {"package": str(package), "clips": len(rows), "subtitles": len(srt_lines)}
+    return {"clips": len(rows), "subtitles": len(srt_lines)}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -8781,17 +8838,10 @@ def main() -> int:
                  message=f"按人工稿开渲：{len(script['lines'])} 句 / {script['chars']} 字")
         else:
             materials_info = probe_stage(project, out)
-            cached_transcript = out / "transcript.json"
-            reuse = (MODE == "review" and cached_transcript.exists()
-                     and not bool(config.get("forceAsr")))
-            if reuse:
-                try:
-                    transcript = json.loads(cached_transcript.read_text("utf-8"))
-                except Exception:  # noqa: BLE001
-                    transcript = []
-                if not transcript:
-                    reuse = False
-            if reuse:
+            transcript = []
+            if MODE == "review" and not config.get("forceAsr") and needs_asr(config)[0]:
+                transcript = reusable_transcript(project, out)
+            if transcript:
                 emit(phase="asr", progress=40,
                      message=f"复用上次转写（{len(transcript)} 个素材，forceAsr 可强制重转）")
             else:

@@ -39,10 +39,14 @@ lines = timeline.split_lines(LONG)
 plan = timeline.build_edl(lines, STORY, target_ratio=0.45)
 print(f"\nEDL: 总长 {plan['total']}s / 解说 {plan['narration']}s / 原片 {plan['original']}s / "
       f"占比 {plan['ratio'] * 100:.1f}%（目标 45%）/ {len(plan['rows'])} 行")
-for item in timeline.check_edl(plan, STORY):
+checks = timeline.check_edl(plan, STORY)
+for item in checks:
     print(("✓ " if item["ok"] else "✗ ") + item["name"] + "：" + item["detail"])
 
 print("\n前 6 行：")
 for row in plan["rows"][:6]:
     print(f"  {row['track']:5s} {row['in']:>7.2f}–{row['out']:>7.2f} ({row['duration']:.2f}s) "
           f"{row.get('beat', '')} {row.get('text', '')[:18]}")
+
+if not all(item["ok"] for item in checks):
+    raise SystemExit(1)
