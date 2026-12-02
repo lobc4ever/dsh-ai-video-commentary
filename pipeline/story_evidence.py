@@ -220,6 +220,7 @@ def synopsis(scenes, chat, model):
                 "按顺序写出人物身份和最初诉求、决定改变的原因、行动、揭晓的真实目的、最终选择及有证据的尾声。"
                 "将线索连起来：对‘回来、回去、带给他们’等省略说法，追溯是谁从哪里出发、目前在哪里、东西从谁交给谁。"
                 "若全剧情境唯一指向某处或某人，就写明并分别引用建立指代和作出决定的场景；仍有多种解释才标未明。"
+                "分别核对出发、旅行转场、到达和决定离开的时序。较晚的对白可以回证先前已经发生的事；实拍地点、展签来源不等于剧中人物所在地。"
                 "角色说自己准备去哪与画面已经抵达是两种事实。用连贯的剧情梳理代替逐镜头列举。"
                 if final else "这只是连续的一部分。按发生顺序提取改变主线的事实、决定、物件用途、对白与未解线索。保留本段最后的重要信息，不能把分段边界当作全剧结局。")
         prompt = (task + "每个事实就近标原始场景 ID。优先保留清晰的画内字幕、信件和黑屏字卡的原意。"
@@ -244,7 +245,7 @@ def synopsis(scenes, chat, model):
 def sentence_map(lines, story, out, model, ask):
     """Search every scene for each line. A match must quote an actual observation or dialogue."""
     catalogue = [compact(s) for s in story["scenes"]]
-    key = digest(["match-v7", model, story["sources"], story["plot"], catalogue])
+    key = digest(["match-v8", model, story["sources"], story["plot"], catalogue])
     def cache_file(item):
         return out / "scene-cache" / (digest([key, item]) + ".json")
     # The preceding sentence can change who a pronoun refers to.
@@ -263,6 +264,7 @@ def sentence_map(lines, story, out, model, ask):
                       '转述说法、解释动机可以用 dialogue。每个事实都须有证据。允许倒叙，缺证据就省略。'
                       '画内台词或信件可证明说过、写过什么。片名角标、水印不能证明地点和身份。愿望不能证明行动已发生。'
                       '人物姓名、物件和“回去”的指代可由全剧已建立的事实确定；所选镜头必须呈现此句本身的决定、动作或原话。'
+                      '每句在本批最多选两个最完整的证据，优先给与台词同步的动作或画内原文。'
                       '输出 {"matches":[{"line":1,"id":"场景ID","kind":"visual或dialogue",'
                       '"quote":"从所选字段复制一段连续的原文，不改标点，不用省略号"}]}。'
                       '\n全片剧情：' + story["plot"] + '\n解说：' + json.dumps(numbered, ensure_ascii=False)
@@ -294,18 +296,26 @@ def sentence_map(lines, story, out, model, ask):
         # Reject plausible but unsupported interpretations, even when only one scene was proposed.
         proposed = [{"line": i, "previous": context[i], "narration": numbered[i], "candidates": hits} for i, hits in candidates.items() if hits]
         accepted = {}
-        if proposed:
+        def verify(group):
             verdict = ask("核对每句与所引证据。动作句要看得到实际变化，不能用事后对白或静态结果替代。"
-                          "解释原因或转述对白可以匹配当时的对白。证据必须支持句子的核心事实，语义相反、"
+                          "解释原因或转述对白可以匹配当时的对白。核对整句的主语、动词、地点和对象；"
+                          "一个分句有证据不能替另一个分句过关。配角说的台词不能归给主角。语义相反、"
                           "人名地点仅见于水印、把愿望说成事实、错认说话者、配到不相干的同期画面、"
                           "含编造细节或仅主题相似就拒绝。一段转写可能跨多个镜头，优先选实际说话人、字卡或道具出现之处。"
                           '格式 {"accepted":[{"line":1,"id":"最合适的场景ID","kind":"原候选的kind"}]}。\n'
                           + "全剧仅用于核对称呼与方向，不能替代所选镜头的动作证据："
-                          + story["plot"] + "\n" + json.dumps(proposed, ensure_ascii=False),
+                          + story["plot"] + "\n" + json.dumps(group, ensure_ascii=False),
                           model=model)
             if not isinstance(verdict.get("accepted"), list):
                 raise ValueError("证据核对未返回 accepted 列表")
-            accepted = {item.get("line"): item for item in verdict["accepted"] if isinstance(item, dict)}
+            allowed = {p["line"] for p in group}
+            return {item.get("line"): item for item in verdict["accepted"]
+                    if isinstance(item, dict) and item.get("line") in allowed}
+        if proposed:
+            groups = list(batches(proposed, 12000))
+            with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+                for decisions in pool.map(verify, groups):
+                    accepted.update(decisions)
         for idx, line in numbered.items():
             options = candidates[idx]
             choice = accepted.get(idx, {})
@@ -328,28 +338,55 @@ def plot_sources(story):
     return [compact(s) for s in story.get("scenes", []) if s["id"] in ids]
 
 
-def review_story_arc(lines, story, model, ask, target):
+def story_arc_issues(lines, story, model, ask):
     prompt = ("独立审读整部剧的口播稿。只检查实质性缺失和矛盾：初次观看的人能否明白人物是谁、"
               "想得到什么、哪个事件改变决定、真正目的、结局的选择与后果。"
               "原片明确交代的核心动机与结局不能只写半截。不要强加固定套路，支线或非必要的片尾不必补。"
               "让第一次听的人听懂方向：‘回去’是回哪，‘送信’是谁托谁送给谁。用前文已建立的关系解析省略的对象，仍无法唯一确定的不要猜。"
-              "确认人名和说话者；明确区别许愿、报道和已发生的行动。若完整准确，返回空 issues 和原稿；"
-              "否则只纠正有证据的问题，保留好句及其原语言和顺序。让每句话可由一个场景支持，"
-              "同一处对白或屏幕文字表明的决定可以转述。不要输出引用编号，保持自然连贯。"
-              f"目标长度约 {target or sum(map(len, lines))} 字。"
-              '返回 {"issues":["实际缺失或错误"],"lines":["改后的口播句。"]}。'
+              "看后文如何回证先前的到达或决定，区分叙事发生地与拍摄地、展牌来源。"
+              "确认人名和说话者；明确区别许愿、报道和已发生的行动。只列会使听众误解主线的缺失或错误，"
+              "每项指出原片支持的具体修正；准确就返回空数组。不要写旁白，不必补进每件道具或片尾细节。"
+              '返回 {"issues":["实际缺失或错误及有依据的修正"]}。'
               + "\n全剧梗概：" + story["plot"] + "\n梗概引用的原片记录：" + json.dumps(plot_sources(story), ensure_ascii=False)
               + "\n待审正文：" + json.dumps(lines, ensure_ascii=False))
     review = ask(prompt, model=model)
     issues = review.get("issues")
     if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
         raise ValueError("全剧文案审读未返回有效问题清单")
+    return issues
+
+
+def review_story_arc(lines, story, model, ask, target):
+    issues = story_arc_issues(lines, story, model, ask)
     if not issues:
         return lines, issues
-    revised = review.get("lines")
+    rewrite = ("你是口播作者。把下面的原稿和纠错意见写成一篇可直接配音的全剧解说。"
+               "听众第一次听就应能理解人物为何一起行动、事情为何发生、最终选择和原因。"
+               "正文只说故事，不念质检结论、取证说明、字幕位置或片中未交代的支线。"
+               "用剧中人已经建立的关系和地点说清收信送信、来去方向，可靠信息有限就用自然的简称。"
+               "主角第一次出场就交代已知的称呼或身份。用因果把选择连起来，避免连续抄对白，不要重复同一个结局。"
+               "每个数组元素只写一个短句，单句最多约 25 字，一处原片能承载它。避免用分号拼接。"
+               f"维持原稿语种，整篇约 {target or sum(map(len, lines))} 字。"
+               '只返回 {"lines":["口播句。"]}。'
+               + "\n全剧梗概：" + story["plot"] + "\n原稿：" + json.dumps(lines, ensure_ascii=False)
+               + "\n必须修正：" + json.dumps(issues, ensure_ascii=False))
+    revised = ask(rewrite, model=model).get("lines")
     if not isinstance(revised, list) or not revised or not all(isinstance(v, str) and v.strip() for v in revised):
         raise ValueError("全剧文案审读未返回有效修订稿")
-    return [v.strip() for v in revised], issues
+    return generated_sentences(revised), issues
+
+
+def split_sentences(clean):
+    clean = re.sub(r'(?<=[a-zA-Z])\.(?=\s|$)', ".\n", clean)
+    return [piece.strip() for piece in re.findall(r'[^。！？!?\n]+(?:[。！？!?]+[”’」』"]*)?', clean)
+            if re.search(r"\w", piece, re.UNICODE)]
+
+
+def generated_sentences(parts):
+    # Models sometimes put an entire paragraph in one JSON string. Match exactly
+    # the units that the narrator will read and that the editor will render.
+    return [sentence for part in parts for sentence in
+            split_sentences(part.replace("；", "。").replace("; ", ". "))]
 
 
 def revise_generated(lines, story, out, model, ask, style="", target=0):
@@ -361,24 +398,23 @@ def revise_generated(lines, story, out, model, ask, style="", target=0):
     if multi and revised != lines:
         corrected, issues = review_story_arc(revised, story, model, ask, target)
         if issues:
-            require_matches(sentence_map(corrected, story, out, model, ask))
-            return corrected
+            revised = repair_generated(corrected, story, out, model, ask, style, target)
+    if multi:
+        rows = sentence_map(revised, story, out, model, ask)
+        supported = [line for line, row in zip(revised, rows) if row["path"]]
+        if supported and len(supported) < len(revised) and not story_arc_issues(supported, story, model, ask):
+            require_matches(sentence_map(supported, story, out, model, ask))
+            return supported
+        require_matches(rows)
     return revised
 
 
-def repair_generated(lines, story, out, model, ask, style, target):
+def condense_draft(lines, story, model, ask, style, target):
     total = sum(map(len, lines))
-    over_budget = target and total > target * 1.35
-    rows = sentence_map(lines, story, out, model, ask)
-    if not over_budget and all(r["path"] for r in rows):
-        return lines
     result = []
-    for start in range(0, len(rows), 16):
-        group = rows[start:start+16]
-        if not over_budget and all(r["path"] for r in group):
-            result.extend(r["text"] for r in group)
-            continue
-        budget = max(1, round((target or total) * sum(len(r["text"]) for r in group) / total))
+    for start in range(0, len(lines), 16):
+        group = lines[start:start+16]
+        budget = max(1, round(target * sum(map(len, group)) / total))
         prompt = (WRITING_RULE + f" 本段约 {budget} 字，最多 {max(2, round(budget/15))} 句。"
                   "像向朋友讲一个故事，先交代起因，讲清改变局面的行动和后果。"
                   "同一动作的多种画面细节合并成一句。省略片名、字幕位置、镜头解读与无关的逐帧描述。"
@@ -387,18 +423,21 @@ def repair_generated(lines, story, out, model, ask, style, target):
                   "对白转述须写明是谁说的，身份不明可写‘有人说’。"
                   '只输出 {"lines":["一句可配画的完整解说。"]}。'
                   + "\n风格：" + style + "\n全片梗概：" + story["plot"]
-                  + "\n本段：" + json.dumps([{"text": r["text"], "evidence": r["cueText"]} for r in group], ensure_ascii=False))
+                  + "\n本段：" + json.dumps(group, ensure_ascii=False))
         revised = ask(prompt, model=model).get("lines")
         if not isinstance(revised, list) or not revised or not all(isinstance(v, str) and v.strip() for v in revised):
             raise ValueError("根据证据修订文案时模型没有返回有效的句子")
-        result.extend(v.strip() for v in revised)
+        result.extend(generated_sentences(revised))
+    return result
 
-    # A rewrite may combine events from different scenes. Repair only those lines,
-    # then let the ordinary evidence gate verify the final wording again.
-    checked = sentence_map(result, story, out, model, ask)
+
+def repair_generated(lines, story, out, model, ask, style, target):
+    if target and sum(map(len, lines)) > target * 1.35:
+        lines = condense_draft(lines, story, model, ask, style, target)
+    checked = sentence_map(lines, story, out, model, ask)
     missing = [r for r in checked if not r["path"]]
     if not missing:
-        return result
+        return lines
     replacements = {}
     for group in batches([{"line": r["no"], "text": r["text"]} for r in missing], 5000):
         prompt = ("这些自动生成的解说句找不到一个能证明整句的场景。按原句号逐项修正："
@@ -417,7 +456,7 @@ def repair_generated(lines, story, out, model, ask, style, target):
                 continue
             parts = item.get("sentences")
             if isinstance(parts, list) and 1 <= len(parts) <= 2 and all(isinstance(p, str) and p.strip() for p in parts):
-                replacements[item["line"]] = [p.strip() for p in parts]
+                replacements[item["line"]] = generated_sentences(parts)
     return [part for row in checked for part in replacements.get(row["no"], [row["text"]])]
 
 

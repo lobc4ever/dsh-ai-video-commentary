@@ -120,10 +120,11 @@ class StoryTests(unittest.TestCase):
             scenes.append(s)
         story = {"scenes": scenes, "plot": "等待 e1s1，收到回信 e2s1。"}
         corrected = ["她一直在等。", "最后收到了回信。"]
-        ask = Mock(return_value={"issues": ["缺少收信结局"], "lines": corrected})
+        ask = Mock(side_effect=[{"issues": ["缺少收信结局"]}, {"lines": ["她一直在等。最后收到了回信。"]}])
         with patch.object(evidence, "sentence_map", return_value=[{"path": "1"}, {"path": "2"}]):
             self.assertEqual(evidence.revise_generated(corrected[:1], story, None, "model", ask), corrected)
         self.assertIn("收到回信", ask.call_args.args[0])
+        self.assertIn("缺少收信结局", ask.call_args.args[0])
 
     def test_failed_middle_chunk_blocks_story_even_if_others_work(self):
         body = "\n".join(marker * 6100 for marker in ("甲", "乙", "丙"))
@@ -133,6 +134,22 @@ class StoryTests(unittest.TestCase):
             return {"beats": [{"what": "开场"}]}
         with self.assertRaisesRegex(RuntimeError, r"\[2\]"):
             story_graph.extract(body, llm=analyze)
+
+    def test_unsupported_detail_can_be_dropped_only_with_complete_remaining_arc(self):
+        story = {"scenes": [{"episode": 1}, {"episode": 2}]}
+        lines = ["她拿到信。", "信封是蓝色。", "她决定回去。"]
+        good = [{"no": 1, "path": "a"}, {"no": 3, "path": "b"}]
+        all_rows = [good[0], {"no": 2, "path": ""}, good[1]]
+        for gaps in ([], ["缺少回去的决定"]):
+            with patch.object(evidence, "review_story_arc", return_value=(lines, [])), \
+                    patch.object(evidence, "repair_generated", return_value=lines), \
+                    patch.object(evidence, "story_arc_issues", return_value=gaps), \
+                    patch.object(evidence, "sentence_map", side_effect=[all_rows, good]):
+                if gaps:
+                    with self.assertRaisesRegex(ValueError, "缺少原片证据"):
+                        evidence.revise_generated(lines, story, None, "", None)
+                else:
+                    self.assertEqual(evidence.revise_generated(lines, story, None, "", None), [lines[0], lines[2]])
 
     def test_whole_seconds_and_episode_filenames(self):
         for stamp, expected in [("00:06:34", 394), ("00:06:34.5", 394.5),
@@ -147,6 +164,8 @@ class StoryTests(unittest.TestCase):
         self.assertEqual([idx[i]["path"] for i in episodes], names)
 
     def test_quoted_sentences_and_unicode_pins(self):
+        self.assertEqual(evidence.generated_sentences(["她收到来信；她决定回去。信寄走了。"]),
+                         ["她收到来信。", "她决定回去。", "信寄走了。"])
         self.assertEqual(review.narration_sentences('有人说：“信在桌上。”然后他走了。'),
                          ['有人说：“信在桌上。”', '然后他走了。'])
         self.assertEqual(review.narration_sentences('He left. She stayed.'), ['He left.', 'She stayed.'])
@@ -169,11 +188,11 @@ class StoryTests(unittest.TestCase):
         def row(i, text, ok):
             return {"no": i, "text": text, "path": "source" if ok else "", "cueText": "证据" if ok else ""}
         checked = [row(1, "两个场景合成的一句。", False), row(2, "说出了动机。", True)]
-        ask = Mock(side_effect=[{"lines": [r["text"] for r in checked]},
-                                {"repairs": [{"line": 1, "sentences": ["第一场发现信封。", "第二场取走信封。"]}]}])
-        with patch.object(evidence, "sentence_map", side_effect=[checked, checked]):
+        ask = Mock(return_value={"repairs": [{"line": 1, "sentences": ["第一场发现信封。", "第二场取走信封。"]}]})
+        with patch.object(evidence, "sentence_map", return_value=checked):
             lines = evidence.revise_generated([r["text"] for r in checked], story, None, "model", ask)
         self.assertEqual(lines, ["第一场发现信封。", "第二场取走信封。", "说出了动机。"])
+        ask.assert_called_once()
 
     def test_same_length_edit_and_missing_or_invented_evidence(self):
         scene = evidence.scene_windows([], 4, "下集.mp4", 2, 12)[0]

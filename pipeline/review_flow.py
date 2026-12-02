@@ -2611,9 +2611,7 @@ def action_copy_map(spec: dict) -> dict:
 
 
 def narration_sentences(body):
-    clean = re.sub(r'(?<=[a-zA-Z])\.(?=\s|$)', ".\n", strip_beat_tags(body))
-    return [piece.strip() for piece in re.findall(r'[^。！？!?\n]+(?:[。！？!?]+[”’」』"]*)?', clean)
-            if re.search(r"\w", piece, re.UNICODE)]
+    return evidence.split_sentences(strip_beat_tags(body))
 
 
 def action_run_all(spec: dict) -> dict:

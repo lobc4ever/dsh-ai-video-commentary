@@ -18,6 +18,11 @@ import voice_clone
 
 
 class ReviewPipelineTests(unittest.TestCase):
+    def test_burned_title_uses_project_metadata_before_the_folder_name(self):
+        self.assertEqual(runner.resolve_drama_title({}, self.out, project_name="海岛来信"), "《海岛来信》")
+        self.assertEqual(runner.resolve_drama_title({"dramaTitle": "手设片名"}, self.out, project_name="海岛来信"),
+                         "《手设片名》")
+
     def test_explicit_review_root_wins_and_existing_runs_stay_in_place(self):
         old, new = self.root / "old", self.root / "new"
         old_run = old / "old_run"

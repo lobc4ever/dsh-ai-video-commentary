@@ -4395,7 +4395,7 @@ def _highlight_keywords(text: str, keywords: list[str] | None, color: str = "#FF
         return text
 
 
-def resolve_drama_title(config: dict, out: Path, materials: list[dict] | None = None) -> str:
+def resolve_drama_title(config: dict, out: Path, materials: list[dict] | None = None, project_name: str = "") -> str:
     """提取对应短剧名称并包上《》书名号（跳过 AI解说-xxxx 这类默认任务名）。"""
     def _clean_name(raw: str) -> str:
         s = str(raw or "").strip().strip("《》").strip()
@@ -4428,7 +4428,7 @@ def resolve_drama_title(config: dict, out: Path, materials: list[dict] | None = 
         pass
 
     # 其次从项目目录名、或素材所在文件夹名提取（如 .../原片/失控的大车/1.mp4 -> 失控的大车）
-    candidates.append(out.parent.name)
+    candidates.extend([project_name, out.parent.name])
     for item in (materials or []):
         p = str((item or {}).get("path") or "") if isinstance(item, dict) else str(item or "")
         if p:
@@ -8446,7 +8446,7 @@ def render_stage(
         _extra = str(_extra).strip()
         if _extra:
             _names.append(_extra)
-    drama_title = resolve_drama_title(config, out, materials_info)
+    drama_title = resolve_drama_title(config, out, materials_info, project.get("name") or "")
     if drama_title:
         emit(phase="render", progress=87, message=f"顶部片名：{drama_title}")
     build_ass(timeline_cues, out, width, height, style, sources, role_tags,
